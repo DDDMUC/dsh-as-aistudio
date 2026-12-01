@@ -1,6 +1,6 @@
 // dsh-fork-anywhere browser half, VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-fork-anywhere/src/client.js  (v0.6.3, sha256 861b66b73de08301)
+// Source: ../dsh-fork-anywhere/src/client.js  (v0.6.3, sha256 dcd353c6d06d6c3c)
 // Regenerate with `npm run vendor`; test/vendor-sync.test.js fails when this is stale.
 //
 // The component registers its factory with the host module loader; inside this
@@ -96,11 +96,11 @@ export default (require) => {
         'number.groupSeparator': ',',
         'copy.summary': '复制摘要',
         'config.generic': '常规设置',
-        'config.compactSuffix': '分叉后的会话标题加「（n）」',
-        'config.compactSuffixHint': '关闭时沿用宿主默认的「标题 (n)」（半角括号、空格在前）；打开时把括号放到标题前，写成「（n）标题」。',
+        'config.compactSuffix': '把分叉编号放到标题前面',
+        'config.compactSuffixHint': '默认关闭，沿用宿主自己的「标题 (n)」（半角括号、空格在前）。打开后写成「（n）标题」——全角括号、编号在最前面。只影响之后新分叉的会话；已经存在的标题要点下面的按钮才改。',
         'config.applyExisting': '立即整理现有会话标题',
-        'config.summary.on': '标题：编号在前',
-        'config.summary.off': '标题：沿用宿主默认',
+        'config.summary.on': '标题：编号在前（已开启）',
+        'config.summary.off': '标题：沿用宿主默认（关闭）',
       },
       en: {
         'action.fork': 'Fork from this message',
@@ -125,10 +125,10 @@ export default (require) => {
         'number.groupSeparator': ',',
         'config.generic': 'General',
         'config.compactSuffix': 'Put the fork number in front of the title',
-        'config.compactSuffixHint': 'Off keeps the shipped "Title (n)" form (ASCII parentheses, space before). On rewrites it as "（n）Title".',
+        'config.compactSuffixHint': 'Off by default: the host own "Title (n)" form is kept (ASCII parentheses, space before). On rewrites it as "（n）Title" - full-width parentheses, number up front. Only forks made from then on are affected; existing titles need the button below.',
         'config.applyExisting': 'Apply to existing sessions now',
-        'config.summary.on': 'Title: number first',
-        'config.summary.off': 'Title: shipped default',
+        'config.summary.on': 'Title: number first (on)',
+        'config.summary.off': 'Title: host default (off)',
       },
     }
 
@@ -1603,7 +1603,10 @@ function removeHost(row) {
     // 存放位置与 dsh-delete-turn 一致：localStorage，键 `<plugin>:prefs`。
 
     const PREFS_KEY = 'dsh-fork-anywhere:prefs'
-    const DEFAULT_NUMBER_FIRST = true
+    // Shipped default: OFF. The host already numbers a fork (`标题 (n)`); putting
+    // the number in front is an opinion about titles, so a fresh install keeps the
+    // host's own form and only someone who asks for it gets the rewrite.
+    const DEFAULT_NUMBER_FIRST = false
 
     function readStoredNumberFirst() {
       try {

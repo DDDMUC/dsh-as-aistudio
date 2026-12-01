@@ -1,6 +1,6 @@
 // dsh-delete-turn browser half, VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-delete-turn/src/client.js  (v0.3.0, sha256 b2183fd2a21020e1)
+// Source: ../dsh-delete-turn/src/client.js  (v0.3.3, sha256 52607f8d82e00bdf)
 // Regenerate with `npm run vendor`; test/vendor-sync.test.js fails when this is stale.
 //
 // The component registers its factory with the host module loader; inside this
@@ -23,6 +23,12 @@ export default (require) => {
     // trip, so a host that is struggling is not polled harder the worse it gets.
     const REFRESH_INTERVAL_MS = 3000
     const REFRESH_BACKOFF_FACTOR = 4
+    // A forced pass this often, whatever the gate says. Some things a pass reads
+    // change without a childList mutation it can see: a rail mark whose row
+    // collapsed by CSS, a host swept by a reload racing this instance. One cheap
+    // pass per interval keeps the page self-healing without letting the cost
+    // follow any event rate.
+    const PASS_SAFETY_INTERVAL_MS = 2000
 
     // --- preferences ----------------------------------------------------------
     //
@@ -34,35 +40,72 @@ export default (require) => {
 
     const PREFS_KEY = 'dsh-delete-turn:prefs'
     const DEFAULT_ASK = true
+    // The message row's action strip is the host's own CSS-module class, so it
+    // is matched by the stable fragment `_actions` rather than a hash. A plugin
+    // that SHADOWS the user slot draws its own strip with its own name (issue
+    // #3: `dsh-plugin-message-edit` publishes `.mtx-actions`), and then the host
+    // fragment matches nothing - the host falls back to absolute positioning and
+    // parks the trash above the edit button, or on the editor box itself while a
+    // row is being edited.
+    //
+    // The list is a preference rather than a hardcoded chain so a shadow plugin's
+    // author can add their own selector without patching this file: an entry
+    // matches when the row contains it, and the FIRST match wins. Order matters
+    // - a shadowing strip must be tried before the host's, or the host fragment
+    // would win on the rows the shadower drew as well.
+    const DEFAULT_ACTION_ANCHORS = ['[class*="mtx-actions"]', '[class*="_actions"]']
+    const MAX_ANCHOR_ENTRIES = 8
+    const MAX_ANCHOR_LENGTH = 120
 
-    function readStoredAsk() {
+    function normalizeAnchorList(value) {
+      if (!Array.isArray(value)) return DEFAULT_ACTION_ANCHORS
+      const out = []
+      for (const entry of value) {
+        if (typeof entry !== 'string') continue
+        const selector = entry.trim()
+        // An empty selector would match every row and move the trash onto the
+        // row body; a selector that throws inside querySelector would break the
+        // whole pass. Neither is allowed in from storage.
+        if (selector === '' || selector.length > MAX_ANCHOR_LENGTH) continue
+        if (out.includes(selector)) continue
+        out.push(selector)
+        if (out.length >= MAX_ANCHOR_ENTRIES) break
+      }
+      return out.length > 0 ? out : DEFAULT_ACTION_ANCHORS
+    }
+
+    function readStoredPrefs() {
+      const fallback = { ask: DEFAULT_ASK, actionAnchors: DEFAULT_ACTION_ANCHORS }
       try {
-        if (typeof window === 'undefined' || !window.localStorage) return DEFAULT_ASK
+        if (typeof window === 'undefined' || !window.localStorage) return fallback
         const raw = window.localStorage.getItem(PREFS_KEY)
-        if (raw === null) return DEFAULT_ASK
+        if (raw === null) return fallback
         const parsed = JSON.parse(raw)
-        return parsed && typeof parsed.ask === 'boolean' ? parsed.ask : DEFAULT_ASK
+        if (!parsed) return fallback
+        return {
+          ask: typeof parsed.ask === 'boolean' ? parsed.ask : DEFAULT_ASK,
+          actionAnchors: normalizeAnchorList(parsed.actionAnchors),
+        }
       } catch {
-        // A missing or malformed entry falls back to the shipped default rather
+        // A missing or malformed entry falls back to the shipped defaults rather
         // than breaking the host: the dialog path is the safe behaviour.
-        return DEFAULT_ASK
+        return fallback
       }
     }
 
-    let askBeforeDelete = readStoredAsk()
+    const stored = readStoredPrefs()
+    let askBeforeDelete = stored.ask
+    let actionAnchors = stored.actionAnchors
     const prefListeners = new Set()
 
     function getPrefs() {
-      return { ask: askBeforeDelete }
+      return { ask: askBeforeDelete, actionAnchors }
     }
 
-    function setAskBeforeDelete(value) {
-      const ask = value === true
-      if (askBeforeDelete === ask) return
-      askBeforeDelete = ask
+    function writePrefs() {
       try {
         if (typeof window !== 'undefined' && window.localStorage) {
-          window.localStorage.setItem(PREFS_KEY, JSON.stringify({ ask }))
+          window.localStorage.setItem(PREFS_KEY, JSON.stringify({ ask: askBeforeDelete, actionAnchors }))
         }
       } catch {
         // Storage that refuses writes (private mode) must not break the toggle.
@@ -74,6 +117,61 @@ export default (require) => {
           console.error('[dsh-delete-turn] preference subscriber threw:', error)
         }
       }
+    }
+
+    function setAskBeforeDelete(value) {
+      const ask = value === true
+      if (askBeforeDelete === ask) return
+      askBeforeDelete = ask
+      writePrefs()
+    }
+
+    function setActionAnchors(value) {
+      const next = normalizeAnchorList(value)
+      if (next.length === actionAnchors.length && next.every((entry, index) => entry === actionAnchors[index])) return
+      actionAnchors = next
+      writePrefs()
+    }
+
+    // The strip a row's action should land in: the first configured selector the
+    // row answers to, or null when the row carries none (the caller then falls
+    // back to absolute positioning). The selector travels back with the node so
+    // CSS can style the injected host to that strip's own metrics instead of the
+    // host default.
+    function actionAnchorFor(row) {
+      if (row === null || typeof row.querySelector !== 'function') return null
+      for (const selector of actionAnchors) {
+        let found = null
+        try {
+          found = row.querySelector(selector)
+        } catch {
+          // A selector the DOM rejects (an entry typed by hand into storage) is
+          // skipped instead of taking the whole apply pass down with it.
+          continue
+        }
+        if (found !== null && found !== undefined) return { node: found, selector }
+      }
+      return null
+    }
+
+    // Is the row currently being edited in place? A shadow plugin swaps the strip
+    // for an editor, and there is no anchor left to land in - parking the trash
+    // on the editor's own corner is what issue #3 reported. The markers are the
+    // shadow plugin's, plus a bare textarea for anything else that edits in place.
+    const EDITING_ROW_SELECTORS = ['.mtx-editor', '.mtx-editor-actions', '.mtx-editor-outside', 'textarea']
+
+    function rowIsBeingEdited(row) {
+      if (row === null || typeof row.querySelector !== 'function') return false
+      for (const selector of EDITING_ROW_SELECTORS) {
+        let found = null
+        try {
+          found = row.querySelector(selector)
+        } catch {
+          continue
+        }
+        if (found !== null && found !== undefined) return true
+      }
+      return false
     }
 
     function subscribePrefs(listener) {
@@ -119,6 +217,9 @@ export default (require) => {
       'config.hint.auto': '删除会直接执行，不再询问。',
       'config.summary.ask': '删除前询问',
       'config.summary.auto': '直接删除',
+      'config.anchors': '按钮落点选择器',
+      'config.anchors.hint': '一行一个。删除按钮插进第一个匹配到的操作栏；都不匹配时悬浮在行右上角。别的插件自己画了操作栏（比如 message-edit 的 .mtx-actions）就把它的选择器加在第一位。',
+      'config.anchors.reset': '恢复默认',
       'error.invalid': '请求无效，请刷新后重试。',
       'error.session-not-active': '这个会话当前未激活，请先打开该会话再删除。',
       'error.session-not-found': '找不到该会话的日志。',
@@ -169,6 +270,9 @@ export default (require) => {
       'config.hint.auto': 'Delete right away without asking.',
       'config.summary.ask': 'Ask before deleting',
       'config.summary.auto': 'Delete without asking',
+      'config.anchors': 'Action strip selectors',
+      'config.anchors.hint': 'One per line. The delete button lands in the first strip the row answers to; when none does it floats at the row corner. A plugin that draws its own strip (message-edit publishes .mtx-actions) goes first in this list.',
+      'config.anchors.reset': 'Reset to defaults',
       'error.invalid': 'Invalid request; refresh and try again.',
       'error.session-not-active': 'This session is not open in DSH; open it first.',
       'error.session-not-found': 'No session log was found for this id.',
@@ -248,6 +352,20 @@ export default (require) => {
       '.dshdt-dialog-error{margin:10px 0 0;color:var(--dsw-alias-state-error-primary,#d54941);font-size:13px;line-height:20px}',
       '.dshdt-config{display:flex;flex-direction:column;gap:8px}',
       '.dshdt-config-hint{margin:0;color:var(--dsw-alias-label-tertiary,#8a8f98);font-size:13px;line-height:20px}',
+      // A shadow plugin that replaces the host action strip publishes its own
+      // metrics; the injected host carries the selector it landed in, so the
+      // 28px circle shrinks to the strip's 26px rounded square instead of
+      // standing a size proud of its neighbours (issue #3).
+      '.dshdt-action-host[data-dshdt-anchor*="mtx-actions"] .dshdt-action{width:26px;height:26px;border-radius:7px}',
+      '.dshdt-action-host[data-dshdt-anchor*="mtx-actions"] .dshdt-action svg{width:16px;height:16px}',
+      '.dshdt-action-host[data-dshdt-anchor*="mtx-actions"]{margin-left:0}',
+      // The JS hide covers the pass the observer runs; this covers the frame
+      // between the editor opening and that pass, so the trash never sits on the
+      // editor box even briefly.
+      '[data-chat-flow-key]:has(.mtx-editor) .dshdt-floating,[data-chat-flow-key]:has(.mtx-editor-actions) .dshdt-floating,[data-chat-flow-key]:has(.mtx-editor-outside) .dshdt-floating{display:none!important}',
+      '.dshdt-config-label{color:var(--dsw-alias-label-secondary,#5c6270);font-size:13px;line-height:20px}',
+      '.dshdt-config-area{width:100%;box-sizing:border-box;min-height:64px;padding:8px 10px;border:1px solid var(--dsw-alias-border-secondary,rgba(127,127,127,.2));border-radius:8px;background:var(--dsw-alias-bg-elevated,#fff);color:var(--dsw-alias-label-primary,inherit);font-family:var(--dsw-font-family-mono,ui-monospace,SFMono-Regular,Menlo,monospace);font-size:12px;line-height:18px;resize:vertical}',
+      '.dshdt-config-area:focus-visible{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:1px}',
       '.dshdt-danger{background:var(--dsw-alias-state-error-primary,#d54941)!important;color:var(--dsw-alias-label-primary-foreground,#fff)!important}',
       '@media (prefers-reduced-motion:reduce){.dshdt-collapsing{transition:none}.dshdt-floating{transition:none}}',
     ].join('')
@@ -922,6 +1040,37 @@ export default (require) => {
       return true
     }
 
+    /**
+     * Whether a delivered batch can change anything a pass reads.
+     *
+     * A text node cannot carry a flow key, open an in-place editor or publish an
+     * action strip, so a batch that only inserts or removes text is the host
+     * rewriting streamed markdown in place - not news for this plugin. Waking a
+     * pass for it is what made the pass rate follow the token rate.
+     *
+     * An empty batch is a hand-driven pass (tests and diagnostics deliver one on
+     * purpose), so it always counts.
+     *
+     * @param records - the records the observer delivered.
+     * @returns true when the batch is worth a pass.
+     */
+    function mutationWakesPass(records) {
+      if (!Array.isArray(records) || records.length === 0) return true
+      for (const record of records) {
+        if (record === null || typeof record !== 'object' || record.type !== 'childList') continue
+        const nodes = Array.from(record.addedNodes || []).concat(Array.from(record.removedNodes || []))
+        for (const node of nodes) {
+          if (node === null || typeof node !== 'object') continue
+          if (node.nodeType !== 1) continue
+          // A batch that also names one of our own hosts is still not news on its
+          // own: `isOwnMutationBatch` only filters batches made of NOTHING else.
+          if (isOwnNode(node)) continue
+          return true
+        }
+      }
+      return false
+    }
+
     function isThinkHost(host) {
       return host.getAttribute(THINK_MARK) === '1' || host.classList.contains(THINK_CLASS)
     }
@@ -1163,14 +1312,26 @@ export default (require) => {
           controller.toggleSelected(key, pick)
         }
       }
-      const anchor = node.kind === 'user' || node.kind === 'steering' ? row.querySelector('[class*="_actions"]') : null
+      const anchor = node.kind === 'user' || node.kind === 'steering' ? actionAnchorFor(row) : null
       if (anchor) {
         host.classList.remove('dshdt-floating')
         row.classList.remove('dshdt-row')
-        if (host.parentElement !== anchor) anchor.appendChild(host)
+        // A shadow plugin that publishes a differently sized strip would leave
+        // the 28px circle punched out of a 26px row of buttons; the attribute
+        // lets CSS bring it down to that strip's own metrics.
+        host.dataset.dshdtAnchor = anchor.selector
+        // A pass that hid the host while the row was edited must lift that hide:
+        // the row is back in a strip, so the reason it was hidden is gone.
+        host.style.display = ''
+        if (host.parentElement !== anchor.node) anchor.node.appendChild(host)
       } else {
         host.classList.add('dshdt-floating')
         row.classList.add('dshdt-row')
+        delete host.dataset.dshdtAnchor
+        // An in-place editor owns the row corner: showing the trash there covers
+        // the box the user is typing in. The observer re-runs the pass once the
+        // editor closes, so hiding is enough - no extra listener is needed.
+        host.style.display = rowIsBeingEdited(row) ? 'none' : ''
         if (host.parentElement !== row) row.appendChild(host)
       }
     }
@@ -1526,6 +1687,185 @@ export default (require) => {
       }
     }
 
+    // --- pass scheduler -------------------------------------------------------
+    //
+    // A streaming reply hands the overlay a NEW ChatSnapshot object every few
+    // frames, and the pass used to run synchronously from the effect that
+    // received it - one full pass per publish, so the cost grew with the output
+    // rate. A pass is O(rows): two document-wide queries, one forced layout per
+    // row for the rail, one style write per rail mark. A text delta can change
+    // none of that - not a row's scope, not its visibility, not the row set.
+    //
+    // So the pass is coalesced to one per frame and gated on the inputs it
+    // actually reads:
+    //
+    //   * `view`  - the controller published: a deletion landed, the ledger
+    //               refreshed, the dialog or the selection changed;
+    //   * `hash`  - a node's kind or scope changed (a step finished and its
+    //               final message id appeared, a tool card got its root seq);
+    //   * `domVersion` - a node the observer cannot attribute to this plugin was
+    //               added or removed: a row mounted, an editor opened, a foreign
+    //               action strip appeared.
+    //
+    // Nothing a streaming frame changes is in that list, so the cost of a
+    // running reply is one cheap hash per frame instead of one pass per frame.
+    // The ledger refresh is NOT gated: it is a 3 s throttled fetch, and a gate
+    // must never be able to starve it (a quiet transcript would never learn
+    // about the seqs it just appended).
+
+    /**
+     * One frame-coalesced pass queue per controller (one per open session, so a
+     * second mounted transcript cannot overwrite the first one's gate).
+     */
+    class PassScheduler {
+      constructor() {
+        this.refs = { snapshot: undefined, view: undefined, controller: undefined, t: undefined }
+        // `pending` is the only thing the guard reads; `frameHandle` exists
+        // solely so a later cancel could find the callback. Keeping the flag
+        // separate matters because a rAF that runs its callback SYNCHRONOUSLY
+        // (a test stub, a polyfill, a reduced-motion path) finishes before it
+        // returns, and the handle it returns is then useless as a "is a pass
+        // already queued?" signal.
+        this.pending = false
+        this.frameHandle = undefined
+        this.forced = false
+        this.domVersion = 0
+        this.lastDomVersion = -1
+        this.lastView = null
+        this.lastHash = -1
+      }
+
+      /** Hand the scheduler the inputs the next frame should read. */
+      setInputs(snapshot, view, controller, t) {
+        this.refs.snapshot = snapshot
+        this.refs.view = view
+        this.refs.controller = controller
+        this.refs.t = t
+        this.schedule()
+      }
+
+      /**
+       * Ask for a pass on the next frame, at most once per frame.
+       *
+       * @param force - run even when the gate sees no change (a hand-driven pass).
+       */
+      schedule(force) {
+        if (force === true) this.forced = true
+        if (this.pending === true) return
+        this.pending = true
+        const run = () => {
+          this.pending = false
+          this.frameHandle = undefined
+          this.run()
+        }
+        // A synchronous rAF runs `run` before returning, which clears `pending`
+        // again - so the flag is already correct either way, and a later
+        // schedule is not swallowed.
+        this.frameHandle = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(run) : window.setTimeout(run, 16)
+      }
+
+      /** A host node the observer cannot attribute to this plugin changed. */
+      markDomChanged() {
+        this.domVersion += 1
+        this.schedule()
+      }
+
+      run() {
+        const { snapshot, view, controller, t } = this.refs
+        if (snapshot === undefined || view === undefined || controller === undefined) return
+        if (!snapshot || typeof snapshot.nodes?.get !== 'function') return
+        const { hash, maxSeq } = passInputs(snapshot)
+        // Outside the gate on purpose: this is one throttled fetch, and skipping
+        // it would freeze the ledger exactly while the transcript is growing.
+        if (view.surfaceReady === true && maxSeq > view.surfaceThrough) controller.requestRefresh()
+        if (!this.forced && hash === this.lastHash && view === this.lastView && this.domVersion === this.lastDomVersion) return
+        this.forced = false
+        this.lastHash = hash
+        this.lastView = view
+        this.lastDomVersion = this.domVersion
+        applyDom(snapshot, view, controller, t)
+      }
+
+      /** Drop the inputs so a pass queued for a closed session does nothing. */
+      clear() {
+        this.refs.snapshot = undefined
+        this.refs.view = undefined
+        this.refs.controller = undefined
+        this.refs.t = undefined
+        this.pending = false
+        this.forced = false
+        this.frameHandle = undefined
+      }
+    }
+
+    const schedulers = new WeakMap()
+
+    /**
+     * The scheduler belonging to `controller`, created on first use.
+     *
+     * @param controller - the per-session deletion controller.
+     * @returns its pass scheduler.
+     */
+    function schedulerFor(controller) {
+      let scheduler = schedulers.get(controller)
+      if (scheduler === undefined) {
+        scheduler = new PassScheduler()
+        schedulers.set(controller, scheduler)
+      }
+      return scheduler
+    }
+
+    /**
+     * A cheap FNV-1a over every node field a pass reads, plus the highest seq it
+     * names.
+     *
+     * Deliberately allocation-free per node: this runs on every frame while a
+     * reply streams, so it may read properties but must not build objects,
+     * arrays or strings per row. `order` is missing on a hand-built snapshot
+     * (tests, diagnostics), so the store's own key order stands in.
+     *
+     * @param snapshot - the chat snapshot the pass would read.
+     * @returns the signature and the highest seq any node names.
+     */
+    function passInputs(snapshot) {
+      const nodes = snapshot.nodes
+      const order = Array.isArray(snapshot.order) ? snapshot.order : Array.from(nodes.keys())
+      let hash = 0x811c9dc5
+      let maxSeq = -1
+      const mix = (value) => {
+        hash ^= value | 0
+        hash = Math.imul(hash, 0x01000193)
+      }
+      const mixText = (text) => {
+        for (let index = 0; index < text.length; index += 1) mix(text.charCodeAt(index))
+      }
+      for (const key of order) {
+        const node = nodes.get(key)
+        if (node === undefined || node === null) {
+          mixText(String(key))
+          continue
+        }
+        const data = node.data || {}
+        const root = data.root
+        const final = data.finalNode
+        const closing = data.closing
+        mixText(typeof node.kind === 'string' ? node.kind : '')
+        mix(typeof node.anchorSeq === 'number' ? node.anchorSeq : 0)
+        mix(typeof data.seq === 'number' ? data.seq : -1)
+        mix(typeof data.turn === 'number' ? data.turn : -1)
+        mix(root && typeof root.seq === 'number' ? root.seq : -1)
+        mix(final && typeof final.seq === 'number' ? final.seq : -1)
+        mix(final && final.messageId !== undefined ? 1 : 0)
+        mix(closing && typeof closing.seq === 'number' ? closing.seq : -1)
+        if (typeof node.anchorSeq === 'number' && node.anchorSeq > maxSeq) maxSeq = node.anchorSeq
+        if (typeof data.seq === 'number' && data.seq > maxSeq) maxSeq = data.seq
+        if (root && typeof root.seq === 'number' && root.seq > maxSeq) maxSeq = root.seq
+        if (final && typeof final.seq === 'number' && final.seq > maxSeq) maxSeq = final.seq
+        if (closing && typeof closing.finalNode?.seq === 'number' && closing.finalNode.seq > maxSeq) maxSeq = closing.finalNode.seq
+      }
+      return { hash: hash >>> 0, maxSeq }
+    }
+
     // --- react entries --------------------------------------------------------
 
     function AssistantAction({ messageId, useDeletion, controller, t }) {
@@ -1658,12 +1998,26 @@ export default (require) => {
 
     // The plugin page entry (the component row's "configure" arrow, slot
     // `plugins.bundle.config`, key `<bundle>`). It renders the bundle page's
-    // one-liner for the manager's summary slot and the toggle card for the page.
+    // one-liner for the manager's summary slot and the card for the page.
     function AskBeforeDeleteOption({ view, t }) {
       const tr = typeof t === 'function' ? t : (key) => key
       const [ask, setAsk] = react.useState(getPrefs().ask)
-      react.useEffect(() => subscribePrefs(() => setAsk(getPrefs().ask)), [])
+      const [anchors, setAnchors] = react.useState(getPrefs().actionAnchors)
+      react.useEffect(
+        () =>
+          subscribePrefs(() => {
+            setAsk(getPrefs().ask)
+            setAnchors(getPrefs().actionAnchors)
+          }),
+        [],
+      )
       if (view === 'summary') return tr(ask ? 'config.summary.ask' : 'config.summary.auto')
+      const draft = anchors.join('\n')
+      // The textarea is a controlled draft, not the stored value: a half-typed
+      // selector must not be committed on every keystroke (a `[` on its own is
+      // not a selector yet, and writing it to storage would blank the button's
+      // landing spot until the line is finished).
+      const commit = (value) => setActionAnchors(String(value).split('\n'))
       return jsxs('div', {
         className: 'dshdt-config',
         children: [
@@ -1673,6 +2027,26 @@ export default (require) => {
             onChange: (checked) => setAskBeforeDelete(checked),
           }),
           jsx('p', { className: 'dshdt-config-hint', children: tr(ask ? 'config.hint.ask' : 'config.hint.auto') }),
+          jsx('p', { className: 'dshdt-config-label', children: tr('config.anchors') }),
+          jsx('textarea', {
+            className: 'dshdt-config-area',
+            rows: 3,
+            spellcheck: false,
+            value: draft,
+            'aria-label': tr('config.anchors'),
+            onBlur: (event) => commit(event.target.value),
+            onInput: (event) => commit(event.target.value),
+          }),
+          jsx('p', { className: 'dshdt-config-hint', children: tr('config.anchors.hint') }),
+          jsx(primitives.Button, {
+            variant: 'text',
+            size: 'sm',
+            onClick: () => {
+              setActionAnchors(DEFAULT_ACTION_ANCHORS)
+              setAnchors(getPrefs().actionAnchors)
+            },
+            children: tr('config.anchors.reset'),
+          }),
         ],
       })
     }
@@ -1685,31 +2059,59 @@ export default (require) => {
         controller.load()
       }, [controller])
 
+      // Feed the scheduler; never run a pass here. A streaming reply replaces
+      // `snapshot` every few frames, so running from this effect made the cost
+      // proportional to the output rate. The scheduler reads the newest inputs
+      // on the next frame and skips the pass when they say nothing changed.
+      const scheduler = schedulerFor(controller)
       react.useEffect(() => {
-        if (snapshot === undefined) return undefined
-        let scheduled = false
-        const run = () => {
-          scheduled = false
-          applyDom(snapshot, view, controller, t)
-        }
-        run()
-        // `applyDom` writes into the subtree this observer watches, so a pass
-        // that moves an injected host is delivered straight back here. Reacting
-        // to that batch would schedule the next pass for a change this plugin
-        // itself just made - a self-feeding loop that never settles. Only a
-        // batch naming a node the host drew is worth another pass.
+        scheduler.setInputs(snapshot, view, controller, t)
+      }, [scheduler, snapshot, view, controller, t])
+
+      // One observer per session, not one per publish. The callback reads the
+      // scheduler's current inputs, so re-creating it on every new snapshot was
+      // pure churn (and the teardown could drop a frame's worth of records).
+      //
+      // `applyDom` writes into the subtree this observer watches, so a pass that
+      // moves an injected host is delivered straight back here. Reacting to that
+      // batch would schedule the next pass for a change this plugin itself just
+      // made - the loop measured in 0.3.0. Only a batch naming a node the host
+      // drew is worth another pass, and only when that node is an element: a
+      // text-only batch is streamed markdown being rewritten, not news.
+      const watching = snapshot !== undefined
+      react.useEffect(() => {
+        if (!watching) return undefined
         const observer = new MutationObserver((records) => {
           if (isOwnMutationBatch(records)) return
-          if (scheduled) return
-          scheduled = true
-          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run)
-          else window.setTimeout(run, 16)
+          if (!mutationWakesPass(records)) return
+          if (!Array.isArray(records) || records.length === 0) {
+            // A hand-driven pass: run it even though the gate may see no change.
+            scheduler.schedule(true)
+            return
+          }
+          scheduler.markDomChanged()
         })
         observer.observe(document.body, { childList: true, subtree: true })
+        // Self-healing tick: see PASS_SAFETY_INTERVAL_MS. Chained rather than
+        // setInterval so a hidden tab stops paying for it entirely.
+        let tick = null
+        const arm = () => {
+          tick = window.setTimeout(() => {
+            if (typeof document !== 'undefined' && document.hidden === true) {
+              arm()
+              return
+            }
+            scheduler.schedule(true)
+            arm()
+          }, PASS_SAFETY_INTERVAL_MS)
+        }
+        arm()
         return () => {
           observer.disconnect()
+          scheduler.clear()
+          if (tick !== null && typeof window.clearTimeout === 'function') window.clearTimeout(tick)
         }
-      }, [snapshot, view, controller, t])
+      }, [controller, watching])
 
       return jsxs(Fragment, {
         // The slot root carries this plugin's namespace as well (I3). It is
@@ -1817,6 +2219,12 @@ export default (require) => {
     // render THE SAME component on its own page instead of re-implementing it:
     // one source of truth for 删除 settings.
     exports.ConfigCard = AskBeforeDeleteOption
+    // The preference store, exported for the same reason and for tests: the
+    // anchor list is what lets a shadowing plugin's own action strip be used as
+    // the landing spot instead of the floating corner (issue #3).
+    exports.getPrefs = getPrefs
+    exports.setActionAnchors = setActionAnchors
+    exports.DEFAULT_ACTION_ANCHORS = DEFAULT_ACTION_ANCHORS
     exports.inject = ['slots', 'locale']
     return module.exports
   }

@@ -4,6 +4,13 @@
 
 ## 中文
 
+**0.6.5** —— 组件跟进：`dsh-delete-turn` 0.3.3。
+
+- `dsh-delete-turn` 0.3.0 → **0.3.3**，跟进三项：
+  - **0.3.1**：删除按钮的落点改成可配置的选择器列表，别的插件接管用户消息槽位、自己画操作栏时（例如发布 `.mtx-actions` 的那种），按钮不再跑到编辑按钮上方或压在编辑框上；设置页多了「按钮落点选择器」输入框。
+  - **0.3.2**：流式输出不再按帧跑全量处理。每会话一个调度器按帧合并，只在视图、节点签名或宿主真的增删节点时才执行；纯文本节点的变更不再唤醒。
+  - **0.3.3**：调度器的排队标志改用布尔值。环境里的 `requestAnimationFrame` 同步执行回调时，旧写法会把标志留成 `undefined`，此后每一趟都被拦下，整个叠加层不再跟随转录。
+
 **0.6.4** —— 组件跟进：`dsh-delete-turn` 0.3.0。
 
 - `dsh-delete-turn` 0.2.9 → **0.3.0**：会话空闲时观察者不再把自己写的变更当成新消息。
@@ -210,6 +217,13 @@
 **0.2.14** —— 浏览器半侧与宿主半侧全部内置：本包没有任何运行时依赖，装它不会再装别的包；宿主半侧改为从运行中的 harness 解析平台包（`_platform.js`），并把组件导入的兄弟模块一起抄进来。
 
 ## English
+
+**0.6.5** —— component bump: `dsh-delete-turn` 0.3.3.
+
+- `dsh-delete-turn` 0.3.0 -> **0.3.3**, picking up three releases:
+  - **0.3.1**: the delete action's landing spot is a configurable selector list, so when another plugin shadows the user-message slot and draws its own action strip (publishing `.mtx-actions`, say) the button no longer lands above the edit button or on the editor box. The settings page gains an "action strip selectors" field.
+  - **0.3.2**: streaming no longer costs a full pass per frame. One scheduler per session coalesces to one pass per frame and runs only when the view, the node signature or a real host insertion/removal changed; text-node churn no longer wakes it.
+  - **0.3.3**: the scheduler's queue flag is a boolean. When the environment's `requestAnimationFrame` runs its callback synchronously, the old code left the flag `undefined` and refused every later pass, so the overlay stopped tracking the transcript.
 
 **0.6.4** —— component bump: `dsh-delete-turn` 0.3.0.
 
