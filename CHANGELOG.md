@@ -4,6 +4,20 @@
 
 ## 中文
 
+**0.6.6** —— 组件跟进：`dsh-rerun-turn` 0.3.2；设置页的组件卡片改成紫色。
+
+- `dsh-rerun-turn` 0.3.1 → **0.3.2**：改完提示词后，中断过的那一轮又能重跑了。
+  原位改写提示词写下的载体落在原轮 `turn/end` 之后，既没有自己的 `turn/start`
+  括号、也没有 `data.turn`，于是拿不到轮次号；重跑列表里「只有提示词、没有回复」
+  的那一支遇到它就跳过 —— 回复未完成的那一轮因此从列表里消失，「保存并重跑」
+  只弹一句「已保存，但这一轮没有可重跑的作答」，重跑没有发生。
+  现在载体会从它替代的那条事件继承轮次，判据收得很紧（只认提示词改写），
+  另外三种载体（本插件的重跑载体、删除载体、压缩折叠载体）刻意不继承 ——
+  它们的 `turn` 是「退役了哪一轮」的溯源信息，不是「它属于哪一轮」的身份信息。
+  **有回复的轮次一直正常，这次修的是回复未完成的那一类。**
+- 设置页的组件设置卡片换成紫色描边 + 左粗边 + 淡紫底，深浅色主题各取一档，
+  卡片名也跟着变色 —— 一眼能分开「哪个设置属于哪个组件」。
+
 **0.6.5** —— 组件跟进：`dsh-delete-turn` 0.3.3。
 
 - `dsh-delete-turn` 0.3.0 → **0.3.3**，跟进三项：
@@ -217,6 +231,24 @@
 **0.2.14** —— 浏览器半侧与宿主半侧全部内置：本包没有任何运行时依赖，装它不会再装别的包；宿主半侧改为从运行中的 harness 解析平台包（`_platform.js`），并把组件导入的兄弟模块一起抄进来。
 
 ## English
+
+**0.6.6** —— component bump: `dsh-rerun-turn` 0.3.2; the component cards on the
+settings page are purple now.
+
+- `dsh-rerun-turn` 0.3.1 -> **0.3.2**: a turn whose reply never finalized can be
+  re-run again after its prompt is edited. The carrier a prompt rewrite writes is
+  appended after the original turn's `turn/end`, so it has no `turn/start` bracket
+  of its own and no `data.turn` - it got no turn number, the "a turn with only a
+  prompt" branch of the rerun list skipped it, and "save and re-run" answered only
+  "saved, but this turn has no reply that can be re-run". The carrier now inherits
+  the turn of the event it replaced, under a deliberately narrow test (a prompt
+  rewrite only); the other three carriers - this plugin's own rerun carrier, the
+  deletion carrier and a compaction's fold carrier - inherit nothing, because their
+  `turn` is provenance ("which turn was retired"), not identity. **Turns that do
+  have a reply were never affected.**
+- The component cards on the settings page get a purple outline, a heavier left
+  edge and a faint purple fill, with one step for each theme, and the card name
+  follows the colour - so which setting belongs to which component reads at a glance.
 
 **0.6.5** —— component bump: `dsh-delete-turn` 0.3.3.
 

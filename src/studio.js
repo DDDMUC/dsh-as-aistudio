@@ -48,7 +48,7 @@ window.__ModuleLoader__.load({
     const NS = 'dsh-as-aistudio'
 
     /** Keep in sync with package.json and src/components.js. */
-    const PLUGIN_VERSION = '0.6.5'
+    const PLUGIN_VERSION = '0.6.6'
 
     /** Presence marker the live verifier reads. */
     const DEBUG_KEY = '__DSH_AS_AISTUDIO__'
@@ -219,7 +219,11 @@ window.__ModuleLoader__.load({
       '.dsas-interopTitle{color:var(--dsw-alias-label-primary);font-size:var(--dsh-content-font-size-secondary,13px);font-weight:600;margin:0}',
             '.dsas-settings{display:flex;flex-direction:column;gap:10px;margin:18px 0 0;padding-top:14px;border-top:1px solid var(--dsas-line,rgba(128,128,128,.25))}',
       '.dsas-settingsTitle{margin:0;font-size:13px;font-weight:600;line-height:20px}',
-      '.dsas-settingCard{display:flex;flex-direction:column;gap:8px;padding:12px 14px;border:1px solid var(--dsas-line,rgba(128,128,128,.25));border-radius:10px}',
+      // 每张组件设置卡是一片紫色：比外层灰线更显眼，左边一道粗边标出卡片起点，
+      // 底色只是一层很淡的紫（不对抗宿主自己的背景，深浅色主题都读得清）。
+      '.dsas-settingCard{display:flex;flex-direction:column;gap:8px;padding:12px 14px;border:1.5px solid var(--dsas-card-line,#8b5cf6);border-left:4px solid var(--dsas-card-line,#8b5cf6);border-radius:10px;background:var(--dsas-card-bg,rgba(139,92,246,.055))}',
+      'body[data-ds-dark-theme]{--dsas-card-line:#a78bfa;--dsas-card-bg:rgba(167,139,250,.11)}',
+      '.dsas-settingCard .dsas-settingName{color:var(--dsas-card-line,#8b5cf6);opacity:1}',
       '.dsas-settingName{margin:0;font-size:12.5px;font-weight:600;line-height:18px;opacity:.75}',
 '.dsas-note{color:var(--dsw-alias-label-tertiary);font-size:12px;line-height:1.7;margin:0}',
     ].join('')
