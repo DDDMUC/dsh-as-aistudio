@@ -4,6 +4,15 @@
 
 ## 中文
 
+**0.6.7** —— 组件跟进：`dsh-log-trim` 0.8.4。
+
+- `dsh-log-trim` 0.8.3 → **0.8.4**：跟进压缩内核的三处修复。`image/offload` 的
+  `data.targets[].seq` 过去不参与重编，重编后停在旧编号，宿主会报
+  `target seq N is not a current surface node`；同时它过去被 `renumber` 搬到日志
+  最前，那一刻节点栈还是空的，`pruneOffloadTargets` 把整条记录连同 targets 判死。
+  现在两者都修了：target 跟着事件一起移动，记录留在原位。
+  `plugin:dsh-edit-turn/patch` 的 `targets[].seq` 是同一个盲点，一并补上。
+
 **0.6.6** —— 组件跟进：`dsh-rerun-turn` 0.3.2；设置页的组件卡片改成紫色。
 
 - `dsh-rerun-turn` 0.3.1 → **0.3.2**：改完提示词后，中断过的那一轮又能重跑了。
@@ -230,7 +239,16 @@
 
 **0.2.14** —— 浏览器半侧与宿主半侧全部内置：本包没有任何运行时依赖，装它不会再装别的包；宿主半侧改为从运行中的 harness 解析平台包（`_platform.js`），并把组件导入的兄弟模块一起抄进来。
 
-## English
+**0.6.7** —— component bump: `dsh-log-trim` 0.8.4.
+
+- `dsh-log-trim` 0.8.3 -> **0.8.4**: follows three fixes in the trim kernel.
+  `image/offload`'s `data.targets[].seq` never took part in renumbering, so the targets
+  kept their old numbers and the host rejected the log with `target seq N is not a
+  current surface node`; separately, `renumber` used to move the record to the very
+  front of the log, where the node stack is empty and `pruneOffloadTargets` judged it
+  and its targets dead. Both are fixed: the targets move with the events they point at
+  and the record stays where it stood. `plugin:dsh-edit-turn/patch`'s `targets[].seq`
+  was the same blind spot and is fixed too.
 
 **0.6.6** —— component bump: `dsh-rerun-turn` 0.3.2; the component cards on the
 settings page are purple now.

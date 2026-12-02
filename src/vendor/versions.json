@@ -1,9 +1,9 @@
 {
-  "dsh-edit-turn": "0.6.4",
+  "dsh-edit-turn": "0.6.5",
   "dsh-rerun-turn": "0.3.2",
   "dsh-delete-turn": "0.3.3",
   "dsh-markdown-bubble": "0.2.1",
-  "dsh-log-trim": "0.8.3",
+  "dsh-log-trim": "0.8.4",
   "dsh-fork-anywhere": "0.6.3",
   "dsh-bare-preset": "0.2.1"
 }
