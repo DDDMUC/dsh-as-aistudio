@@ -1,6 +1,6 @@
 // dsh-fork-anywhere browser half, VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-fork-anywhere/src/client.js  (v0.6.3, sha256 dcd353c6d06d6c3c)
+// Source: ../dsh-fork-anywhere/src/client.js  (v0.6.4, sha256 f5536283f9d42351)
 // Regenerate with `npm run vendor`; test/vendor-sync.test.js fails when this is stale.
 //
 // The component registers its factory with the host module loader; inside this
@@ -11,7 +11,7 @@ export default (require) => {
     const react = require('react')
 
     const NS = 'dsh-fork-anywhere'
-    const PLUGIN_VERSION = '0.6.3'
+    const PLUGIN_VERSION = '0.6.4'
     /** Own node namespace: only elements carrying it are ever removed (I3). */
     const HOST_ATTR = 'data-dsfa-host'
     const HOST_SELECTOR = '[data-dsfa-host="1"]'
@@ -2424,6 +2424,29 @@ function removeHost(row) {
      * @param ctx - client cordis context.
      */
     function apply(ctx) {
+      // The client graph can activate one bundle twice: the boot row and a reload both
+      // reach here, and so does an aggregator that mounts this package. A second run
+      // does not stack - it COLLIDES: every slots.register below throws
+      // "already has an entry for key ...", and the console fills with four warnings
+      // that look like real failures. One apply per document is the contract.
+      // The guard is scoped to the DOCUMENT, not to the window: one document runs this
+      // bundle once, and a host that swaps documents (or a test that builds several)
+      // must not be locked out of its own. `document` is always present where apply
+      // runs for real, and absent in the pure-Node tests, which is exactly the split
+      // this needs.
+      const guardHost = typeof document === 'undefined' || document === null
+        ? null
+        : (document.documentElement === undefined ? null : document.documentElement)
+      const canGuard = guardHost !== null &&
+        typeof guardHost.getAttribute === 'function' &&
+        typeof guardHost.setAttribute === 'function'
+      if (canGuard) {
+        if (guardHost.getAttribute('data-dsfa-applied') === 'yes') {
+          console.info('[dsh-fork-anywhere] already applied in this document; skipping the second run')
+          return
+        }
+        guardHost.setAttribute('data-dsfa-applied', 'yes')
+      }
       // Feature 1's fork must land on `compaction/end` exactly; the platform's own
       // `forkAt` cannot express that, so the vendored row calls this instead.
       globalThis.__dsfaForkAtCompaction = (sessionId, atSeq) =>
@@ -2803,10 +2826,9 @@ function removeHost(row) {
         }
         removeAll(typeof document === 'undefined' ? null : document)
         removeStyles()
-        if (toastTimer !== null) {
-          clearTimeout(toastTimer)
-          toastTimer = null
-        }
+        // Release the guard, or a reload that disposes and re-applies would be locked
+        // out of its own document.
+        if (canGuard && typeof guardHost.removeAttribute === 'function') guardHost.removeAttribute('data-dsfa-applied')
       }, 'dsh-fork-anywhere: teardown')
     }
 

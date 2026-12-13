@@ -1,6 +1,6 @@
 // dsh-delete-turn browser half, VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-delete-turn/src/client.js  (v0.3.3, sha256 52607f8d82e00bdf)
+// Source: ../dsh-delete-turn/src/client.js  (v0.4.2, sha256 4424358abb47c95c)
 // Regenerate with `npm run vendor`; test/vendor-sync.test.js fails when this is stale.
 //
 // The component registers its factory with the host module loader; inside this
@@ -28,7 +28,13 @@ export default (require) => {
     // collapsed by CSS, a host swept by a reload racing this instance. One cheap
     // pass per interval keeps the page self-healing without letting the cost
     // follow any event rate.
-    const PASS_SAFETY_INTERVAL_MS = 2000
+    // Self-healing backstop: re-run a pass even when no mutation woke us, for the
+    // host change our observer cannot see. 2 s (0.5 Hz) was unnecessarily eager
+    // for that: with the writes below now guarded, a tick that finds nothing to
+    // change still walks every row and forces layout, so the interval is the
+    // background cost. 15 s keeps the safety net without paying for it 30x a
+    // minute.
+    const PASS_SAFETY_INTERVAL_MS = 15000
 
     // --- preferences ----------------------------------------------------------
     //
@@ -1248,8 +1254,18 @@ export default (require) => {
         rowActions.set(row, entry)
       }
       const { host, button, turn, check } = entry
-      if (badgeOnly) host.dataset.dshdtBadgeOnly = '1'
-      else delete host.dataset.dshdtBadgeOnly
+      // Every write below is guarded by "only if the value actually changes".
+      // A pass runs on every host mutation AND on the 2 s backstop, so an
+      // unconditional write here becomes a constant background load that scales
+      // with the transcript: setting `aria-pressed` to the value it already has
+      // still produces a mutation record and still invalidates style (measured:
+      // `classList.add` of an EXISTING token writes the attribute, and
+      // `setAttribute` with an identical value does too).
+      if (badgeOnly) {
+        if (host.dataset.dshdtBadgeOnly !== '1') host.dataset.dshdtBadgeOnly = '1'
+      } else if (host.dataset.dshdtBadgeOnly !== undefined) {
+        delete host.dataset.dshdtBadgeOnly
+      }
       if (button.getAttribute('aria-label') !== label) {
         button.setAttribute('aria-label', label)
         button.setAttribute('title', label)
@@ -1287,24 +1303,28 @@ export default (require) => {
         const selecting = view.selecting === true
         const selected = selecting && key !== '' && view.selected.has(key)
         if (selecting) {
-          row.dataset.dshdtSelect = '1'
-          row.classList.add('dshdt-select-on')
+          if (row.dataset.dshdtSelect !== '1') row.dataset.dshdtSelect = '1'
+          if (!row.classList.contains('dshdt-select-on')) row.classList.add('dshdt-select-on')
           // Physically move the node onto the row for the duration of the
           // mode; the same element and handler go back to the host after.
           if (check.parentElement !== row) row.appendChild(check)
         } else {
-          delete row.dataset.dshdtSelect
-          row.classList.remove('dshdt-select-on')
+          if (row.dataset.dshdtSelect !== undefined) delete row.dataset.dshdtSelect
+          if (row.classList.contains('dshdt-select-on')) row.classList.remove('dshdt-select-on')
           if (check.parentElement !== host) host.appendChild(check)
         }
-        if (selected) row.classList.add('dshdt-checked')
-        else row.classList.remove('dshdt-checked')
+        if (selected) {
+          if (!row.classList.contains('dshdt-checked')) row.classList.add('dshdt-checked')
+        } else if (row.classList.contains('dshdt-checked')) {
+          row.classList.remove('dshdt-checked')
+        }
         const checkLabel = selected ? t('action.tooltip.selected') : t('action.tooltip.select')
         if (check.getAttribute('aria-label') !== checkLabel) {
           check.setAttribute('aria-label', checkLabel)
           check.setAttribute('title', checkLabel)
         }
-        check.setAttribute('aria-pressed', selected ? 'true' : 'false')
+        const pressed = selected ? 'true' : 'false'
+        if (check.getAttribute('aria-pressed') !== pressed) check.setAttribute('aria-pressed', pressed)
         check.onclick = (event) => {
           event.preventDefault()
           event.stopPropagation()
@@ -1314,24 +1334,25 @@ export default (require) => {
       }
       const anchor = node.kind === 'user' || node.kind === 'steering' ? actionAnchorFor(row) : null
       if (anchor) {
-        host.classList.remove('dshdt-floating')
-        row.classList.remove('dshdt-row')
+        if (host.classList.contains('dshdt-floating')) host.classList.remove('dshdt-floating')
+        if (row.classList.contains('dshdt-row')) row.classList.remove('dshdt-row')
         // A shadow plugin that publishes a differently sized strip would leave
         // the 28px circle punched out of a 26px row of buttons; the attribute
         // lets CSS bring it down to that strip's own metrics.
-        host.dataset.dshdtAnchor = anchor.selector
+        if (host.dataset.dshdtAnchor !== anchor.selector) host.dataset.dshdtAnchor = anchor.selector
         // A pass that hid the host while the row was edited must lift that hide:
         // the row is back in a strip, so the reason it was hidden is gone.
-        host.style.display = ''
+        if (host.style.display !== '') host.style.display = ''
         if (host.parentElement !== anchor.node) anchor.node.appendChild(host)
       } else {
-        host.classList.add('dshdt-floating')
-        row.classList.add('dshdt-row')
-        delete host.dataset.dshdtAnchor
+        if (!host.classList.contains('dshdt-floating')) host.classList.add('dshdt-floating')
+        if (!row.classList.contains('dshdt-row')) row.classList.add('dshdt-row')
+        if (host.dataset.dshdtAnchor !== undefined) delete host.dataset.dshdtAnchor
         // An in-place editor owns the row corner: showing the trash there covers
         // the box the user is typing in. The observer re-runs the pass once the
         // editor closes, so hiding is enough - no extra listener is needed.
-        host.style.display = rowIsBeingEdited(row) ? 'none' : ''
+        const wanted = rowIsBeingEdited(row) ? 'none' : ''
+        if (host.style.display !== wanted) host.style.display = wanted
         if (host.parentElement !== row) row.appendChild(host)
       }
     }
@@ -1563,10 +1584,20 @@ export default (require) => {
           removeRowAction(row)
           debugSkip(key, row, hidden ? 'hidden' : target === null ? 'no-target' : !covered ? 'not-covered' : 'not-deletable')
         }
-        if (deletable && target !== null && turnTarget !== null) row.dataset.dshdtTurn = '1'
-        else delete row.dataset.dshdtTurn
-        if (!hidden && covered && !rowDeletable(node, seqs, view)) row.dataset.dshdtNoTarget = '1'
-        else delete row.dataset.dshdtNoTarget
+        // Same compare-before-write rule as `injectRowAction`: these two flags
+        // sit on the row rather than the host, and a pass that finds them
+        // already set must not touch the attribute. (Measured as the LAST
+        // remaining source of idle mutations: 130 rows x 1 write per pass.)
+        if (deletable && target !== null && turnTarget !== null) {
+          if (row.dataset.dshdtTurn !== '1') row.dataset.dshdtTurn = '1'
+        } else if (row.dataset.dshdtTurn !== undefined) {
+          delete row.dataset.dshdtTurn
+        }
+        if (!hidden && covered && !rowDeletable(node, seqs, view)) {
+          if (row.dataset.dshdtNoTarget !== '1') row.dataset.dshdtNoTarget = '1'
+        } else if (row.dataset.dshdtNoTarget !== undefined) {
+          delete row.dataset.dshdtNoTarget
+        }
       }
       for (const think of document.querySelectorAll('[data-variant="think"]')) {
         const row = think.closest('[data-chat-flow-key]')
@@ -1728,6 +1759,11 @@ export default (require) => {
         // already queued?" signal.
         this.pending = false
         this.frameHandle = undefined
+        // Which family the pending handle came from, so `cancel()` knows which
+        // canceller to call. `requestAnimationFrame` returns an integer and
+        // `setTimeout` returns a timer object in the browser and an integer in
+        // Node, so the handle itself cannot tell us.
+        this.frameKind = undefined
         this.forced = false
         this.domVersion = 0
         this.lastDomVersion = -1
@@ -1756,12 +1792,19 @@ export default (require) => {
         const run = () => {
           this.pending = false
           this.frameHandle = undefined
+          this.frameKind = undefined
           this.run()
         }
         // A synchronous rAF runs `run` before returning, which clears `pending`
         // again - so the flag is already correct either way, and a later
         // schedule is not swallowed.
-        this.frameHandle = typeof requestAnimationFrame === 'function' ? requestAnimationFrame(run) : window.setTimeout(run, 16)
+        if (typeof requestAnimationFrame === 'function') {
+          this.frameKind = 'frame'
+          this.frameHandle = requestAnimationFrame(run)
+        } else {
+          this.frameKind = 'timer'
+          this.frameHandle = window.setTimeout(run, 16)
+        }
       }
 
       /** A host node the observer cannot attribute to this plugin changed. */
@@ -1786,7 +1829,22 @@ export default (require) => {
         applyDom(snapshot, view, controller, t)
       }
 
-      /** Drop the inputs so a pass queued for a closed session does nothing. */
+      /**
+       * Cancel a pass that is already queued, and drop the inputs behind it.
+       *
+       * Dropping the inputs alone is not enough. `clear()` runs when the overlay
+       * unmounts (a session switch, a closed transcript), and a frame queued a
+       * moment earlier is still in the platform's queue at that point: refs are
+       * cleared, so `run()` returns immediately and draws nothing - but it ALSO
+       * had `pending` reset under it, so the next session's `setInputs` schedules
+       * a second frame while the old one is still queued. From then on there are
+       * two callbacks in flight and one handle, and the one handle gets cleared
+       * by whichever fires first: the queue is no longer cancellable.
+       *
+       * Both handle families have to be cancelled through their own canceller -
+       * handing a `setTimeout` id to `cancelAnimationFrame` (or the reverse) is a
+       * silent no-op.
+       */
       clear() {
         this.refs.snapshot = undefined
         this.refs.view = undefined
@@ -1794,7 +1852,20 @@ export default (require) => {
         this.refs.t = undefined
         this.pending = false
         this.forced = false
+        const handle = this.frameHandle
+        const kind = this.frameKind
         this.frameHandle = undefined
+        this.frameKind = undefined
+        if (handle === undefined) return
+        try {
+          if (kind === 'frame') {
+            if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(handle)
+          } else if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+            window.clearTimeout(handle)
+          }
+        } catch {
+          // A canceller that throws must not take the unmount down with it.
+        }
       }
     }
 
