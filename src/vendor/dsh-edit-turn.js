@@ -1,6 +1,6 @@
 // dsh-edit-turn browser half, VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-edit-turn/lib/client.js  (v0.6.6, sha256 4701e9ec5f008087)
+// Source: ../dsh-edit-turn/lib/client.js  (v0.6.10, sha256 938e658f5787a2e0)
 // Regenerate with `npm run vendor`; test/vendor-sync.test.js fails when this is stale.
 //
 // The component registers its factory with the host module loader; inside this
@@ -4058,7 +4058,7 @@ export default (require) => {
       controller.rowCount = rowCount
       // A hidden tab draws no rows, and there is nothing to refresh for a reader
       // who is not looking. Without this guard a backgrounded window kept asking
-      // the host to re-read and re-fold a 20 MB log - the 2026-11-23 host outage
+      // the host to re-read and re-fold a 20 MB log - the host outage
       // (234 connections, 2.4 G RSS) was made of exactly these polls.
       if (typeof document !== 'undefined' && document.hidden === true) return
       // No backoff here on purpose: a row appearing is a discrete event (a reply

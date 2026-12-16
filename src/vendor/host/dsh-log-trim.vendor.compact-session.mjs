@@ -1,6 +1,6 @@
 // dsh-log-trim host half (dsh-log-trim.vendor.compact-session.mjs), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-log-trim/lib/vendor.compact-session.mjs  (v0.8.5, sha256 5845e76cd447187f)
+// Source: ../dsh-log-trim/lib/vendor.compact-session.mjs  (v0.8.7, sha256 99b7903c43f4e265)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the
@@ -2069,7 +2069,85 @@ function remapSeqFields(value, remap, eventType) {
   return { value: out, drop: false }
 }
 
-export function renumber(events) {
+/**
+ * 只重编号、只修引用，不动顺序。
+ *
+ * @param {object[]} events - 已选好的事件（保持原顺序）。
+ * @returns {{ events: object[], mapping: Map<number, number>, refsFixed: number }}
+ */
+function renumberInPlace(events) {
+  const mapping = new Map()
+  events.forEach((event, index) => mapping.set(event.seq, index))
+  const remap = (seq) => (mapping.has(seq) ? mapping.get(seq) : null)
+  const turnMap = new Map()
+  let nextTurn = 1
+  for (const event of events) {
+    if (event.type !== 'turn/start') continue
+    const old = event.data?.turn
+    if (Number.isSafeInteger(old) && !turnMap.has(old)) turnMap.set(old, nextTurn++)
+  }
+  const orphanMap = new Map()
+  let nextOrphan = nextTurn
+  const mapTurn = (turn) => {
+    if (turnMap.has(turn)) return turnMap.get(turn)
+    if (!orphanMap.has(turn)) orphanMap.set(turn, nextOrphan++)
+    return orphanMap.get(turn)
+  }
+  const stepMap = new Map()
+  for (const event of events) {
+    const turn = event.data?.turn
+    const step = event.data?.step
+    if (!Number.isSafeInteger(turn) || !Number.isSafeInteger(step)) continue
+    const next = mapTurn(turn)
+    let perTurn = stepMap.get(next)
+    if (perTurn === undefined) { perTurn = new Map(); stepMap.set(next, perTurn) }
+    if (!perTurn.has(step)) perTurn.set(step, perTurn.size + 1)
+  }
+  const out = []
+  for (const event of events) {
+    const next = { ...event, seq: mapping.get(event.seq) }
+    if (event.data !== undefined && event.data !== null) {
+      const data = { ...event.data }
+      if (Number.isSafeInteger(data.turn)) data.turn = mapTurn(data.turn)
+      if (Number.isSafeInteger(data.step)) {
+        const perTurn = stepMap.get(mapTurn(event.data.turn))
+        if (perTurn !== undefined && perTurn.has(event.data.step)) data.step = perTurn.get(event.data.step)
+      }
+      const remapped = remapSeqFields(data, remap, event.type)
+      if (remapped.drop) {
+        if (SURFACE_TYPES.has(event.type)) {
+          next.data = { ...remapped.value }
+          delete next.data.sourceEventSeqs
+        } else {
+          continue
+        }
+      } else {
+        next.data = remapped.value
+      }
+    }
+    if (event.surfaceOp !== undefined && event.surfaceOp !== null && typeof event.surfaceOp === 'object') {
+      const startSeq = remap(Number(event.surfaceOp.startSeq))
+      const endSeq = remap(Number(event.surfaceOp.endSeq))
+      next.surfaceOp = startSeq !== null && endSeq !== null
+        ? { ...event.surfaceOp, startSeq, endSeq }
+        : 'append'
+    }
+    // sourceEventSeqs 在事件**顶层**，不在 data 里 —— 不重编的话它会继续指着旧号，
+    // 宿主校验时报「sourceEventSeqs must reference earlier events」。
+    if (Array.isArray(event.sourceEventSeqs)) {
+      const moved = event.sourceEventSeqs
+        .map((seq) => (Number.isSafeInteger(seq) ? remap(seq) : null))
+        .filter((seq) => seq !== null)
+      if (moved.length === 0) delete next.sourceEventSeqs
+      else next.sourceEventSeqs = moved
+    }
+    out.push(next)
+  }
+  return { events: out, mapping, refsFixed: 0 }
+}
+
+export function renumber(events, options = {}) {
+  if (options.keepOrder === true) return renumberInPlace(events);
   // ── 0) 系统提示词搬到最前，并改成 append ─────────────────────────────────
   //
   // 宿主规定表面 node 0 是系统提示词。日志里它可能是一条"替换 node 0"的
@@ -2100,8 +2178,34 @@ export function renumber(events) {
     // 「已失效」、整条删掉 —— 卸载记账连同它的 target 集体消失。它必须留在原位。
     'image/offload',
   ])
-  const head = events.filter((e) => !RELATIONSHIP_TYPES.has(e.type))
-  const body = events.filter((e) => RELATIONSHIP_TYPES.has(e.type))
+  // 带「指向别的 seq」的字段的事件不能搬去 head。
+  //
+  // head 会被整体挪到日志最前，而这些记录引用的是 body 里的节点（例如
+  // `plugin:timeline/request` 的 `contextSeq` 指向那一轮的 `step/start`）。
+  // 搬走之后引用者排到了被引用者前面，宿主直接报
+  // `contextSeq = N 不比它更早`。原日志里它们本来都在后面，按原位留在 body
+  // 就保持了先后关系；格式层不管这些类型，留在 body 任何位置都合法。
+  const hasSeqRefs = (event) => {
+    const walk = (value, key) => {
+      if (value === null || value === undefined) return false
+      if (Array.isArray(value)) return value.some((item) => walk(item, key))
+      if (typeof value !== 'object') {
+        if (!Number.isSafeInteger(value)) return false
+        return /Seqs$/.test(key ?? '') || SEQ_FIELD_NAMES.has(key) || /Seq$/.test(key ?? '')
+      }
+      return Object.entries(value).some(([name, item]) => {
+        if (name === 'throughSeq') return false
+        if (/Range$/.test(name) && item !== null && typeof item === 'object' && Number.isSafeInteger(item.start)) return true
+        if ((event.type === PATCH_EVENT_TYPE || event.type === 'image/offload') && name === 'targets') {
+          return Array.isArray(item) && item.some((target) => Number.isSafeInteger(target?.seq))
+        }
+        return walk(item, name)
+      })
+    }
+    return walk(event?.data, '')
+  }
+  const head = events.filter((e) => !RELATIONSHIP_TYPES.has(e.type) && !hasSeqRefs(e))
+  const body = events.filter((e) => RELATIONSHIP_TYPES.has(e.type) || hasSeqRefs(e))
 
   const sysIndex = body.findIndex(
     (e) => (e.type === 'system/message' || e.type === 'developer/message') && textLengthOf(e) > 0,
@@ -2134,19 +2238,39 @@ export function renumber(events) {
     // （`system/message requires a protected first surface head`）。
     const surfAt = rest.findIndex(isSurfaceType)
     if (surfAt >= 0) {
-      // sys 必须落在已开启的 turn + step 里，所以把紧邻的 step/start 提到它前面。
+      // sys 要落在一个**完整的** step 里，所以把它的 step/start 和紧随其后的
+      // step/end 一起取出来，插成 `step/start + sys + step/end`。
+      //
+      // 这里不能要求 step/start 已经排在第一个表面事件之后：重建（rebuildSurface）
+      // 产物的顺序本来就是 turn/start + step/start + 表面事件，那个条件永远不成立，
+      // 于是 step/start 留在原地、sys 被插到 step/end 之后，格式层报
+      // `system/message does not match an open turn and step`。只取 start 不取 end
+      // 又会报 `step/end does not match an open turn and step`。
       const moved = []
       const remaining = []
-      rest.forEach((event, index) => {
-        if (index >= surfAt && event.type === 'step/start' && moved.length === 0 && stepStart !== undefined && event.seq === stepStart.seq) {
+      const stepEnd = stepStart === undefined
+        ? undefined
+        : rest.find((e) => e.type === 'step/end' && e.seq > stepStart.seq)
+      for (const event of rest) {
+        if (stepStart !== undefined && event.type === 'step/start' && event.seq === stepStart.seq) {
           moved.push(event)
-          return
+          continue
+        }
+        if (stepEnd !== undefined && event.type === 'step/end' && event.seq === stepEnd.seq) {
+          continue
         }
         remaining.push(event)
-      })
+      }
       const at = remaining.findIndex(isSurfaceType)
       const insertAt = at < 0 ? remaining.length : at
-      ordered = [...head, ...remaining.slice(0, insertAt), ...moved, sys, ...remaining.slice(insertAt)]
+      ordered = [
+        ...head,
+        ...remaining.slice(0, insertAt),
+        ...moved,
+        sys,
+        ...(stepEnd === undefined ? [] : [stepEnd]),
+        ...remaining.slice(insertAt),
+      ]
     } else {
       const anchor = stepStart ?? turnStart
       if (anchor === undefined) {
@@ -3077,6 +3201,13 @@ export async function stageTrim(logFile, keep, options = {}) {
   // `step/end does not match an open turn and step` 或
   // `compaction checkpoint has no matching compaction/summary`。
   // 所以这条路径直接进入校验/写盘。
+  if (trimmed.fallback === true && options.allowFallback !== true) {
+    // 这份日志按「窗口数」切会改变模型视图 —— 硬闸门就是为此设的。兜底的
+    // 「按可见区重切」实测在这类会话上走不通：产物里 checkpoint 与它的
+    // compaction 组会互相打架（删组则载体悬空、留组则跨轮），最后要么被宿主拒收、
+    // 要么表面节点数变化。跳过是唯一安全的选择，等专门的修复再做。
+    throw new Error('不需要裁：按窗口切会改变模型视图，兜底重切暂不可用')
+  }
   if (trimmed.fallback === true) {
     assertNoGoalEventsDropped(original.events, trimmed.events)
     const renamedFallback = { events: trimmed.events, refsFixed: 0, titlesDropped: 0, compactionDropped: 0 }
