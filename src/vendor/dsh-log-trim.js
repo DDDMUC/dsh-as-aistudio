@@ -1,6 +1,6 @@
 // dsh-log-trim browser half, VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-log-trim/lib/client.js  (v0.8.7, sha256 837291e5e92f98b8)
+// Source: ../dsh-log-trim/lib/client.js  (v0.8.5, sha256 5e9b4bc63df3a121)
 // Regenerate with `npm run vendor`; test/vendor-sync.test.js fails when this is stale.
 //
 // The component registers its factory with the host module loader; inside this
@@ -27,24 +27,30 @@ export default (require) => {
         kind: 'toggle',
       },
       {
+        key: 'flattenOnBoot',
+        label: '① 启动时折叠编辑痕迹',
+        hint: '把 edit/rerun/delete 的载体就地落实、删掉载体与被盖住的行，再按表面重写（不可逆，有备份，校验不过不写）',
+        kind: 'toggle',
+      },
+      {
         key: 'streamOnBoot',
-        label: '① 启动时清理流式回放',
+        label: '② 启动时清理流式回放',
         hint: '回放记录与最终正文重复，完成之后界面不再读它，启动时一律清空（缺用量或正文含图片的行不动）。这一项不提供保留轮数',
         kind: 'toggle',
       },
       {
         key: 'losslessOnBoot',
-        label: '② 启动时清理已遮蔽事件',
-        hint: '只删被 replace 盖住、界面早就不显示的行。要重编号，收益约 13%，默认关',
+        label: '③ 启动时清理已遮蔽事件',
+        hint: '只删被 replace 盖住、界面早就不显示的行。① 跑的时候自动跳过（折叠已把它们带走）；要重编号，收益约 13%，默认关',
         kind: 'toggle',
       },
       {
         key: 'trimOnBoot',
-        label: '③ 启动时裁剪窗口',
+        label: '④ 启动时裁剪窗口',
         hint: '把模型早已看不到的旧窗口切掉，切点对齐检查点保留的尾巴，模型视图不变',
         kind: 'toggle',
       },
-      { key: 'keepWindows', label: '保留窗口数', hint: '窗口不少于 4 就切：偶数留 2 窗、奇数留 3 窗；被切掉的每 2 窗存成 <日志>.h-NNN 历史切片（宿主不读、永不删除）。此项保留但不再影响裁剪量', min: 1, max: 50, step: 1, kind: 'number' },
+      { key: 'keepWindows', label: '保留窗口数', hint: '只保留最后 N 个检查点窗口（最少 1，默认 2）。切点在检查点「保留的尾巴」起点，所以 1 也不会丢模型内容', min: 1, max: 50, step: 1, kind: 'number' },
       {
         key: 'minDroppableEvents',
         label: '至少要能省下',

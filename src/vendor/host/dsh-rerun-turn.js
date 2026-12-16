@@ -1,6 +1,6 @@
 // dsh-rerun-turn host half (dsh-rerun-turn.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-rerun-turn/lib/index.js  (v0.3.4, sha256 31dd569a52a61e6a)
+// Source: ../dsh-rerun-turn/lib/index.js  (v0.3.2, sha256 ea8decf5ce585fd4)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the
@@ -101,7 +101,7 @@ const ROUTE_PREFIX = '/dsh-rerun-turn'
 // character class still refuses everything that could leave a path or a URL:
 // `/`, `\`, `..` (the first character must be alphanumeric, so a leading dot
 // is already out), whitespace and control characters.
-const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,253}$/
+const SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 const PROMPT_DEADLINE_MS = 30_000
 const FLUSH_DEADLINE_MS = 5_000
 const DEFAULT_IDLE_TIMEOUT_MS = 10 * 60_000

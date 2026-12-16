@@ -4066,7 +4066,7 @@ window.__ModuleLoader__.load({
       controller.rowCount = rowCount
       // A hidden tab draws no rows, and there is nothing to refresh for a reader
       // who is not looking. Without this guard a backgrounded window kept asking
-      // the host to re-read and re-fold a 20 MB log - the host outage
+      // the host to re-read and re-fold a 20 MB log - the 2026-11-23 host outage
       // (234 connections, 2.4 G RSS) was made of exactly these polls.
       if (typeof document !== 'undefined' && document.hidden === true) return
       // No backoff here on purpose: a row appearing is a discrete event (a reply
@@ -8125,73 +8125,15 @@ window.__ModuleLoader__.load({
     // Process group rows use the composite key `["process", anchorMemberKey,
     // part]` (ui-chat's ProcessState). The second element names the member node
     // the group is anchored to, which is the node the group row must follow.
-    /**
-     * 一行代表的**节点 key**。
-     *
-     * 宿主从 0.3.0-rc.1 起把「过程组」里的行拆成两层：`data-chat-flow-key` 变成
-     * 复合 key `[nodeKey, groupPart]`（思考、工具调用这些 `process` 部分都是这样），
-     * 而真正的节点 key 挪到了 `data-chat-node-key`。只用 flow-key 去找快照节点，
-     * 过程行一律查不到 —— 于是删除之后它们既不隐藏、也没有按钮，就留在屏幕上
-     * （issue #10：删掉回复，它前面的思考还在）。
-     *
-     * 旧宿主没有 `data-chat-node-key`，这时回落到 flow-key，两边都成立。
-     *
-     * @param {Element} row - 转录里的一行。
-     * @returns {string|null} 节点 key；两样都没有时为 null。
-     */
-    function nodeKeyOf(row) {
-      if (row === null || typeof row.getAttribute !== 'function') return null
-      const nodeKey = row.getAttribute('data-chat-node-key')
-      if (typeof nodeKey === 'string' && nodeKey !== '') return nodeKey
-      const flowKey = row.getAttribute('data-chat-flow-key')
-      if (typeof flowKey === 'string' && flowKey !== '') return flowKey
-      return null
-    }
-
-    /**
-     * 复合 key 指向的那个节点 key。
-     *
-     * 两种形状都认：
-     *   - 旧宿主：`["process", "<memberKey>", "<part>"]`，锚点在第 2 项；
-     *   - 0.3.0 起：`["<nodeKey>", "<groupPart>"]`，锚点在第 1 项。
-     *
-     * 只认旧形状时，新版过程行（思考、工具调用）全部解析不出来，删除之后
-     * 它们留在原地 —— 那正是 issue #10 看到的现象。
-     *
-     * @param {string} key - 行上的 flow/group key。
-     * @returns {string|undefined} 锚点节点 key；不是复合 key 时为 undefined。
-     */
     function groupAnchorKey(key) {
-      if (typeof key !== 'string' || !key.startsWith('[')) return undefined
-      let parsed
+      if (!key.startsWith('["process"')) return undefined
       try {
-        parsed = JSON.parse(key)
+        const parsed = JSON.parse(key)
+        if (Array.isArray(parsed) && parsed[0] === 'process' && typeof parsed[1] === 'string') return parsed[1]
       } catch {
         // not a composite key
-        return undefined
-      }
-      if (!Array.isArray(parsed)) return undefined
-      // 旧形状：["process", memberKey, part]
-      if (parsed[0] === 'process' && typeof parsed[1] === 'string') return parsed[1]
-      // 0.3.0 起：["<nodeKey>", "<groupPart>"]
-      if (parsed.length === 2 && typeof parsed[0] === 'string' && parsed[0] !== '' && typeof parsed[1] === 'string') {
-        return parsed[0]
       }
       return undefined
-    }
-
-    /**
-     * 这一行是不是宿主画的「过程组外壳」（`data-step-process` / `data-chat-group-key`）。
-     *
-     * 外壳自己不带节点，所以既查不到快照、也不该有按钮；它该跟着自己那一组的
-     * 成员一起消失。
-     *
-     * @param {Element} row - 转录里的一行。
-     * @returns {boolean} 是过程组外壳时为 true。
-     */
-    function isProcessGroupSeat(row) {
-      if (row === null || typeof row.getAttribute !== 'function') return false
-      return row.getAttribute('data-chat-group-key') !== null || row.getAttribute('data-step-process') !== null
     }
 
     // Other producers can rewrite a message in place through a replacement
@@ -8302,9 +8244,8 @@ window.__ModuleLoader__.load({
      * picked up, and `applyDom` writes into that same subtree. Re-appending an
      * injected host is a childList change, so the observer hands the plugin back
      * its own write: every pass schedules the next one and the loop never ends.
-     * Measured on a long idle transcript: one core pegged, host moves and style
-     * recalculations in the hundreds per second, frame rate collapsing to single
-     * digits.
+     * Measured on a 176-step transcript: one core at 100%, ~320 host moves and
+     * ~200 style recalculations per second, frame rate down from 62 to 11.
      *
      * A batch with no records carries no news and is left to the caller, which
      * keeps a hand-driven pass working; a batch that names any host node is
@@ -8781,8 +8722,8 @@ window.__ModuleLoader__.load({
       // (not from DOM heights) so it is stable across the pass.
       const contentTurns = new Set()
       for (const row of rows) {
-        const key = nodeKeyOf(row)
-        if (key === null) continue
+        const key = row.getAttribute('data-chat-flow-key')
+        if (!key) continue
         const node = snapshot.nodes.get(key)
         if (!node || !CONTENT_KINDS.has(node.kind)) continue
         const turn = row.getAttribute('data-chat-turn')
@@ -8795,8 +8736,8 @@ window.__ModuleLoader__.load({
 
       for (const row of rows) {
         if (!(row instanceof HTMLElement)) continue
-        const key = nodeKeyOf(row)
-        if (key === null) continue
+        const key = row.getAttribute('data-chat-flow-key')
+        if (!key) continue
         // A deletion opens a bookkeeping turn to host its empty carrier; the
         // host still draws a process row for it, so hide the whole turn.
         const turn = row.getAttribute('data-chat-turn')
@@ -8808,17 +8749,6 @@ window.__ModuleLoader__.load({
         }
         let node = snapshot.nodes.get(key)
         if (!node) {
-          // 过程组的外壳自己没有节点。它该跟着「这一轮还剩不剩内容行」走：
-          // 删掉一轮的回复之后，外壳里包着的过程行都没了，壳还在屏幕上就是
-          // 一条孤零零的「思考过程」横条（issue #10 的残影之一）。
-          if (isProcessGroupSeat(row)) {
-            const seatTurn = row.getAttribute('data-chat-turn')
-            if (seatTurn !== null && seatTurn !== '') {
-              setRowHidden(row, !contentTurns.has(seatTurn), animate)
-            }
-            removeRowAction(row)
-            continue
-          }
           const flowKind = row.getAttribute('data-chat-flow-kind')
           const userish = flowKind === null || flowKind === '' || USERISH_FLOW_KINDS.has(flowKind)
           if (userish) node = nodeFromKey(key, view)
@@ -10803,24 +10733,30 @@ html[data-dshmb-layout="full"] .dshmb-attachments{justify-content:flex-start!imp
         kind: 'toggle',
       },
       {
+        key: 'flattenOnBoot',
+        label: '① 启动时折叠编辑痕迹',
+        hint: '把 edit/rerun/delete 的载体就地落实、删掉载体与被盖住的行，再按表面重写（不可逆，有备份，校验不过不写）',
+        kind: 'toggle',
+      },
+      {
         key: 'streamOnBoot',
-        label: '① 启动时清理流式回放',
+        label: '② 启动时清理流式回放',
         hint: '回放记录与最终正文重复，完成之后界面不再读它，启动时一律清空（缺用量或正文含图片的行不动）。这一项不提供保留轮数',
         kind: 'toggle',
       },
       {
         key: 'losslessOnBoot',
-        label: '② 启动时清理已遮蔽事件',
-        hint: '只删被 replace 盖住、界面早就不显示的行。要重编号，收益约 13%，默认关',
+        label: '③ 启动时清理已遮蔽事件',
+        hint: '只删被 replace 盖住、界面早就不显示的行。① 跑的时候自动跳过（折叠已把它们带走）；要重编号，收益约 13%，默认关',
         kind: 'toggle',
       },
       {
         key: 'trimOnBoot',
-        label: '③ 启动时裁剪窗口',
+        label: '④ 启动时裁剪窗口',
         hint: '把模型早已看不到的旧窗口切掉，切点对齐检查点保留的尾巴，模型视图不变',
         kind: 'toggle',
       },
-      { key: 'keepWindows', label: '保留窗口数', hint: '窗口不少于 4 就切：偶数留 2 窗、奇数留 3 窗；被切掉的每 2 窗存成 <日志>.h-NNN 历史切片（宿主不读、永不删除）。此项保留但不再影响裁剪量', min: 1, max: 50, step: 1, kind: 'number' },
+      { key: 'keepWindows', label: '保留窗口数', hint: '只保留最后 N 个检查点窗口（最少 1，默认 2）。切点在检查点「保留的尾巴」起点，所以 1 也不会丢模型内容', min: 1, max: 50, step: 1, kind: 'number' },
       {
         key: 'minDroppableEvents',
         label: '至少要能省下',
@@ -14205,7 +14141,7 @@ function removeHost(row) {
     const NS = 'dsh-as-aistudio'
 
     /** Keep in sync with package.json and src/components.js. */
-    const PLUGIN_VERSION = '0.6.10'
+    const PLUGIN_VERSION = '0.6.8'
 
     /** Presence marker the live verifier reads. */
     const DEBUG_KEY = '__DSH_AS_AISTUDIO__'

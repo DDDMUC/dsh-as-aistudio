@@ -1,6 +1,6 @@
 // dsh-log-trim host half (dsh-log-trim.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-log-trim/lib/index.js  (v0.8.7, sha256 d519c1b2e822b731)
+// Source: ../dsh-log-trim/lib/index.js  (v0.8.5, sha256 090cdd5670b7b974)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the
@@ -39,15 +39,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { appendArchive, archiveInfo, archivePathOf, readArchive } from './dsh-log-trim.archive.js'
 import { applyTrim, commitTrim, dropShadowedPrefix, encodeLogAsync, foldSurface, isSessionLocked, keepLastWindows, readLogAsync, renumber, windowsOf } from './dsh-log-trim.vendor.compact-session.mjs'
-import { applyWindowSplit, keepWindowsFor, SPLIT_MIN } from './dsh-log-trim.window-split.js'
-import { newCompactions, readLastFrame, watchSessions } from './dsh-log-trim.watcher.js'
-import { applyLossless, applyStreamOnly, planLossless, applyRebuild } from './dsh-log-trim.lossless.js'
+import { applyFlatten, applyLossless, applyStreamOnly, planLossless, applyRebuild } from './dsh-log-trim.lossless.js'
 import { orphanGoalRounds, stripOrphanGoalSources } from './dsh-log-trim.goal-repair.js'
 import { readLedger, recordFor } from './dsh-log-trim.ledger.js'
 
 export const name = 'dsh-log-trim'
 export const PLUGIN_ID = name
-export const PLUGIN_VERSION = '0.8.7'
+export const PLUGIN_VERSION = '0.8.2'
 export const ROUTE_PREFIX = '/api/dsh-log-trim'
 
 /**
@@ -232,9 +230,11 @@ export async function trimOne(logFile, config) {
   let result
   if (config.mode === 'rebuild') {
     result = await applyRebuild(logFile, config)
+  } else if (config.mode === 'flatten') {
+    result = await applyFlatten(logFile, config)
   } else if (config.mode === 'window') {
     const beforeEvents = config.recordLedger === false ? [] : await safeEvents(logFile)
-    result = await applyWindowSplit(logFile, { streamKeepTurns: 0 })
+    result = await applyTrim(logFile, config.keepWindows, { streamKeepTurns: 0 })
     await noteWindowTrim(logFile, result, config.recordLedger, beforeEvents, config.recordLedger === false ? [] : await safeEvents(logFile))
   } else {
     const plan = await planLossless(logFile, config)
@@ -251,8 +251,6 @@ export async function trimOne(logFile, config) {
     model: result.model,
     backup: path.basename(result.backup),
     prunedBackups: pruned,
-    // 对切之后被切掉的原始事件去了哪里：宿主不读，永不删除。
-    ...(result.history === undefined ? {} : { history: result.history }),
     ...(archive === null ? {} : { archive }),
   }
 }
@@ -706,9 +704,6 @@ export const DEFAULTS = {
   scanOnBoot: true,
   repairOnBoot: true,
   keepWindows: 2,
-  // 压缩驱动：日志一变就只解最后一帧，看有没有新的压缩记录，据此累加窗口数。
-  watchCompaction: true,
-  watchDebounceMs: 1500,
   minDroppableEvents: 500,
   minBytes: 262144,
   minRatio: 0.2,
@@ -718,13 +713,15 @@ export const DEFAULTS = {
   // 旧回合的流式回放记录（与 data.message 逐块重复）只留最近几轮，其余删掉。
   // 启动时为所有空闲日志清一次旧回合的流式回放（与是否裁窗口无关）。
   streamOnBoot: true,
+  // 每次扫描先把 edit/rerun/delete 的载体折叠掉（重启即自动执行）。
+  flattenOnBoot: false,
   // 每次改写过日志就记一笔统计（账本文件，别的插件可读）；关掉就不记。
   recordLedger: true,
-  // 启动时是否裁剪窗口（关掉就只剩清理）。
+  // 启动时是否裁剪窗口（关掉就只剩折叠/清理）。
   trimOnBoot: true,
   // 只在开启时清理“已被 replace 盖住、界面早就不显示”的事件（要重编号，默认关）。
   losslessOnBoot: false,
-  // 完美备份：每次裁剪前，把「档案里还没有的事件」追加进会话目录的
+  // 完美备份：每次裁剪/折叠前，把「档案里还没有的事件」追加进会话目录的
   // .archive/ 档案。会话里只留 keepWindows 窗，档案保留全部历史。默认关，
   // 与 backupKeep 并存（那个是裁剪前快照，这个是跨裁剪累积的全程档案）。
   perfectBackup: false,
@@ -749,9 +746,47 @@ export const DEFAULTS = {
  * @returns {object} 生效配置。
  */
 
+/**
+ * 这台机器上有没有装 ai-studio 系（聚合包或那三个会写载体的插件）。
+ *
+ * 只看 profile 的 `package.json`：聚合包与三个组件都出现在
+ * `dsh.profile.bundles` 或 `dependencies` 里，读文件即可，不需要联网也不需要
+ * 宿主提供插件清单接口。
+ *
+ * @param {string} [home] - 家目录（测试用）。
+ * @returns {boolean} 装了就是 true；任何异常都当作没装。
+ */
+export function hasAggregatedWriters(home = os.homedir()) {
+  const markers = ['dsh-as-aistudio', 'dsh-edit-turn', 'dsh-rerun-turn', 'dsh-delete-turn']
+  const profiles = path.join(home, '.dsh', 'profiles')
+  let names = []
+  try {
+    names = fs.readdirSync(profiles)
+  } catch {
+    return false
+  }
+  for (const name of names) {
+    let manifest
+    try {
+      manifest = JSON.parse(fs.readFileSync(path.join(profiles, name, 'package.json'), 'utf8'))
+    } catch {
+      continue
+    }
+    const bundles = manifest?.dsh?.profile?.bundles
+    const deps = manifest?.dependencies ?? {}
+    const all = [...(Array.isArray(bundles) ? bundles : []), ...Object.keys(deps)]
+    if (markers.some((marker) => all.includes(marker))) return true
+  }
+  return false
+}
 
 export function resolveConfig(raw = {}) {
   const merged = { ...DEFAULTS }
+  // 装了 ai-studio 系（edit/rerun/delete）就意味着日志里会持续出现载体：
+  // 没有显式设置过 flattenOnBoot 时，默认打开“启动时折叠”，否则痕迹会一直堆着。
+  if (raw.flattenOnBoot === undefined || raw.flattenOnBoot === null) {
+    merged.flattenOnBoot = hasAggregatedWriters()
+  }
   for (const key of Object.keys(DEFAULTS)) {
     const value = raw[key]
     if (value === undefined || value === null) continue
@@ -783,8 +818,12 @@ export function resolveConfig(raw = {}) {
       if (typeof value === 'boolean') merged.isolateRoots = value
       continue
     }
+    if (key === 'flattenOnBoot') {
+      if (typeof value === 'boolean') merged.flattenOnBoot = value
+      continue
+    }
     if (key === 'mode') {
-      if (value === 'lossless' || value === 'window' || value === 'rebuild') merged.mode = value
+      if (value === 'lossless' || value === 'window' || value === 'rebuild' || value === 'flatten') merged.mode = value
       continue
     }
     if (key === 'keepWindows') {
@@ -810,19 +849,7 @@ export function resolveConfig(raw = {}) {
  * @returns {{ should: boolean, reason: string }} 结论与理由。
  */
 export function planTrim(report, config) {
-  // 窗口模式只看窗口：够 2 的倍数且不少于 4 就切。条数、占比、体积、模型视图
-  // 这些闸门是给「无损/重建」留的，窗口规则本身已经把收益锁死了，再叠一层只会
-  // 让该切的时候不切。
-  if (config.mode === 'window') {
-    // 只看窗口：界面上（带检查点）的窗数不少于 4 就切。
-    // 偶数留 2、奇数留 3，被切掉的永远是偶数，能整片（每 2 窗一份）切完。
-    const realWindows = report.realWindows ?? report.windows
-    if (realWindows < SPLIT_MIN) return { should: false, reason: `只有 ${realWindows} 个窗口，未到 ${SPLIT_MIN}` }
-    return { should: true, reason: `窗口 ${realWindows} → ${keepWindowsFor(realWindows)}，其余窗口转入历史切片` }
-  }
-  if ((report.realWindows ?? report.windows) <= config.keepWindows) {
-    return { should: false, reason: `只有 ${report.realWindows ?? report.windows} 个窗口，不需要裁` }
-  }
+  if (report.windows <= config.keepWindows) return { should: false, reason: `只有 ${report.windows} 个窗口，不需要裁` }
   if (report.droppable < config.minDroppableEvents) {
     return { should: false, reason: `可丢弃 ${report.droppable} 条，少于阈值 ${config.minDroppableEvents}` }
   }
@@ -886,6 +913,29 @@ export function writeMemory(memory) {
 }
 
 
+/**
+ * 日志里有多少条插件载体（edit / rerun / delete 的“注释行”）。
+ *
+ * @param {string} logFile - 日志路径。
+ * @returns {number} 载体条数；读不出来时抛错，由调用方当作 0。
+ */
+export async function carriersIn(logFile) {
+  const log = await readLogAsync(logFile)
+  let count = 0
+  for (const event of log.events) {
+    // 回复块补丁（`plugin:dsh-edit-turn/patch`）没有 `data.source`，但它同样是
+    // 待折叠的痕迹：不数它，「只编辑过回复」的会话重启时就不会触发折叠。
+    if (String(event?.type ?? '').endsWith('/patch') && Array.isArray(event?.data?.targets) && event.data.targets.length > 0) {
+      count += 1
+      continue
+    }
+    const source = event?.data?.source
+    if (source === null || source === undefined) continue
+    const kind = source.kind
+    if (typeof kind === 'string' && (kind.startsWith('plugin:') || typeof source.editedBy === 'string')) count += 1
+  }
+  return count
+}
 
 export function listLogs(root) {
   if (!fs.existsSync(root)) return []
@@ -953,11 +1003,7 @@ export async function estimate(logFile, keepWindows) {
     // 不是同一个数，于是 planTrim 判「4 窗 > 2，该裁、能丢 55.9%」，执行时
     // keepLastWindows 却按真实窗数（3 ≤ … 之外）返回 cutSeq:null，被记成 skipped。
     // 界面和日志都说该裁，实际一条不动 —— 就是这个口径差造成的。
-    // 总窗数：`windowsOf` 的口径，包含"会话开头到第一个检查点"的设置窗。
-    // 窗口对切按这个数判定（切出来的切片就是按这个区间切的），所以判定与执行
-    // 必须用同一个数。`realWindows` 单独给出，供无损/重建模式的旧判定用。
-    windows: windowsOf(log.events).length,
-    realWindows: trimmed.realWindows ?? trimmed.windows,
+    windows: trimmed.realWindows ?? trimmed.windows,
     cutSeq: trimmed.cutSeq,
     droppable: trimmed.dropped + shadowed.dropped,
     modelBefore: before,
@@ -1071,11 +1117,14 @@ export async function runScan(config, logger = {}) {
       summary.skipped.push({ sessionId, reason: '读不到文件大小' })
       continue
     }
-    if (config.mode !== 'window' && bytes < config.minBytes) {
-      // 体积门槛只挡「无损 / 重建」这种按字节算收益的活。窗口模式的判定只看窗口，
-      // 体积不参与。
-      summary.skipped.push({ sessionId, reason: `只有 ${Math.round(bytes / 1024)} KB，低于最小体积阈值 ${Math.round(config.minBytes / 1024)} KB` })
-      continue
+    if (bytes < config.minBytes) {
+      // 体积门槛只该挡「裁窗口」这种省空间的活：折叠是清理痕迹，小日志同样
+      // 需要跑（否则一个 10 KB 的会话里改过、重跑过的痕迹永远留着）。
+      const pending = config.flattenOnBoot === false ? 0 : await carriersIn(logFile).catch(() => 0)
+      if (pending === 0) {
+        summary.skipped.push({ sessionId, reason: `只有 ${Math.round(bytes / 1024)} KB，低于最小体积阈值 ${Math.round(config.minBytes / 1024)} KB` })
+        continue
+      }
     }
     let mtimeMs = 0
     try {
@@ -1125,8 +1174,37 @@ export async function runScan(config, logger = {}) {
         summary.failed.push({ sessionId, reason: `目标轮次修复失败：${error instanceof Error ? error.message : String(error)}` })
       }
     }
-    // 编辑插件留下的载体不归这里管：折叠那件事已经搬到 dsh-log-flatten。
-    // 这里只做两件与「宿主自己的残留」有关的事：清流式回放、裁窗口。
+    // 先折叠：edit/rerun/delete 的载体是“注释行”，落成正文后日志才是“本来如此”。
+    // 折叠完继续往下走，于是同一份日志还能顺带被裁窗口（两步都各自验过才写）。
+    // 这个计数跨两个分支用（折叠要不要跑、清理已遮蔽要不要跳过），必须在外层声明。
+    let carriers = 0
+    if (config.flattenOnBoot !== false) {
+      try {
+        carriers = await carriersIn(logFile)
+      } catch {
+        carriers = 0
+      }
+      if (carriers > 0) {
+        try {
+          const flattened = await applyFlatten(logFile, config)
+          summary.trimmed.push({
+            sessionId,
+            reason: `折叠 edit/rerun/delete 痕迹（${flattened.before.events} → ${flattened.after.events} 条）`,
+            before: flattened.before.bytes,
+            after: flattened.after.bytes,
+            events: [flattened.before.events, flattened.after.events],
+            backup: flattened.backup,
+            prunedBackups: pruneBackups(logFile, config.backupKeep),
+          })
+          const stat = fs.statSync(logFile)
+          bytes = stat.size
+          mtimeMs = stat.mtimeMs
+        } catch (error) {
+          summary.failed.push({ sessionId, reason: `折叠失败：${error instanceof Error ? error.message : String(error)}` })
+          continue
+        }
+      }
+    }
     // 清流式回放是独立一步：它不依赖裁窗口，也不改行数/轮次/表面。
     if (config.streamOnBoot === true) {
       try {
@@ -1151,10 +1229,14 @@ export async function runScan(config, logger = {}) {
         continue
       }
     }
-    // “清理已被遮蔽的事件”（要重编号，默认关）：它只删界面早就不显示的行，
-    // 不改轮次也不碰载体。折叠（dsh-log-flatten 那件事）原本也会顺手把它们带走，
-    // 所以以前这一步是冗余的；折叠搬走之后它就是独立的省空间手段了。
-    if (config.losslessOnBoot === true) {
+    // 先做“清理已被遮蔽的事件”（要重编号，默认关）：它只删界面早就不显示的行，
+    // 不改轮次也不碰载体；叠在裁剪/折叠之前跑，后面的步骤看到的就是干净日志。
+    //
+    // 但折叠会重建整份日志（遮蔽行本来就不会写回），两者最终结果一致——
+    // 实测同一份日志：只清理 711 ms、只折叠 268 ms、先清理再折叠 839 ms，
+    // 最后都是 1,673 条 / 598 KB。所以折叠要跑的时候，这一步纯属浪费。
+    const flattenWillRun = config.flattenOnBoot === true && carriers > 0
+    if (config.losslessOnBoot === true && !flattenWillRun) {
       try {
         const plan = await planLossless(logFile, config)
         if (plan.should) {
@@ -1281,7 +1363,7 @@ export async function runScan(config, logger = {}) {
     }
     try {
       const beforeEvents = config.mode === 'window' && config.recordLedger !== false ? await safeEvents(logFile) : []
-      const result = config.mode === 'window' ? await applyWindowSplit(logFile) : await applyLossless(logFile, config, lossless)
+      const result = config.mode === 'window' ? await applyTrim(logFile, config.keepWindows) : await applyLossless(logFile, config, lossless)
       if (config.mode === 'window') await noteWindowTrim(logFile, result, config.recordLedger, beforeEvents, await safeEvents(logFile))
       const pruned = pruneBackups(logFile, config.backupKeep)
       summary.savedBytes += Math.max(0, result.before.bytes - result.after.bytes)
@@ -1307,109 +1389,6 @@ export async function runScan(config, logger = {}) {
   const line = `扫 ${summary.scanned} 个会话：裁 ${summary.trimmed.length}，跳过 ${summary.skipped.length}，失败 ${summary.failed.length}，省 ${(summary.savedBytes / 1048576).toFixed(1)} MB（${summary.ms} ms）`
   if (typeof logger.info === 'function') logger.info(`[dsh-log-trim] ${line}`)
   return summary
-}
-
-
-/**
- * 压缩驱动的窗口计数。
- *
- * 宿主没有压缩事件可订阅，但压缩一定写 `compaction/end`。这里盯着会话目录：
- * 日志一变就只解最后一帧，发现没见过的压缩就把这一窗计上；到阈值且没被宿主
- * 持有时立刻切，被持有时进待办、等它解锁。
- *
- * 计数只在「第一次见到某个会话」时做一次全量基线，之后全靠尾帧推进。
- */
-const compactionWatch = {
-  states: new Map(),
-  pending: new Set(),
-  running: new Set(),
-}
-
-/** 一个会话的当前界面窗口数，以及已经计过数的压缩 id。 */
-async function measureSession(logFile) {
-  const { events } = await readLogAsync(logFile)
-  const seen = new Set()
-  for (const event of events) {
-    if (event.type !== 'compaction/end') continue
-    const id = event.data?.compactionId
-    if (typeof id === 'string') seen.add(id)
-  }
-  return {
-    windows: windowsOf(events).filter((window) => window.checkpointSeq !== null).length,
-    seen,
-  }
-}
-
-/**
- * 一次变化：更新计数，必要时切。
- *
- * @param {string} logFile - 变化的日志。
- * @param {object} config - 生效配置。
- * @param {object} logger - 日志接口。
- */
-async function onSessionTouch(logFile, config, logger) {
-  if (compactionWatch.running.has(logFile) === true) return
-  if (fs.existsSync(logFile) === false) return
-  const state = compactionWatch.states.get(logFile)
-  let windows
-  if (state === undefined) {
-    // 第一次见到：做一次全量基线（每个会话一辈子一次）。
-    try {
-      const measured = await measureSession(logFile)
-      compactionWatch.states.set(logFile, { ...measured, touchedAt: Date.now() })
-      windows = measured.windows
-    } catch {
-      return
-    }
-  } else {
-    const frames = await readLastFrame(logFile)
-    const { fresh } = newCompactions(frames, state.seen)
-    if (fresh.length === 0) {
-      state.touchedAt = Date.now()
-      return
-    }
-    state.windows += fresh.length
-    state.touchedAt = Date.now()
-    windows = state.windows
-  }
-
-  if (windows < SPLIT_MIN) return
-  if (isSessionLocked(logFile)) {
-    compactionWatch.pending.add(logFile)
-    return
-  }
-  compactionWatch.running.add(logFile)
-  try {
-    const result = await applyWindowSplit(logFile, { streamKeepTurns: 0 })
-    // 切完用**实测**窗口数覆盖计数，不做推算。
-    const next = Number.isFinite(result.windowsAfter) ? result.windowsAfter : keepWindowsFor(windows)
-    const current = compactionWatch.states.get(logFile)
-    compactionWatch.states.set(logFile, {
-      windows: next,
-      seen: current === undefined ? new Set() : current.seen,
-      touchedAt: Date.now(),
-    })
-    if (typeof logger?.info === 'function') {
-      logger.info(`[dsh-log-trim] 压缩驱动裁剪：${path.basename(path.dirname(logFile))} 窗口 ${windows} → ${next}`)
-    }
-  } catch (error) {
-    const text = error instanceof Error ? error.message : String(error)
-    if (typeof logger?.warn === 'function') logger.warn(`[dsh-log-trim] 压缩驱动裁剪未写入：${text}`)
-  } finally {
-    compactionWatch.running.delete(logFile)
-  }
-}
-
-/** 待办队列：被宿主持有的会话，解锁后立刻切。 */
-function watchPending(config, logger) {
-  const timer = setInterval(() => {
-    for (const logFile of [...compactionWatch.pending]) {
-      if (fs.existsSync(logFile) === false || isSessionLocked(logFile)) continue
-      compactionWatch.pending.delete(logFile)
-      void onSessionTouch(logFile, config, logger)
-    }
-  }, 30000)
-  return () => clearInterval(timer)
 }
 
 /**
@@ -1494,7 +1473,7 @@ export function apply(ctx, config = {}) {
           const plan = planTrim(report, live)
           if (plan.should) {
             const beforeEvents = live.recordLedger === false ? [] : await safeEvents(logFile)
-            const done = await applyWindowSplit(logFile, { streamKeepTurns: 0 })
+            const done = await applyTrim(logFile, live.keepWindows, { streamKeepTurns: 0 })
             await noteWindowTrim(logFile, done, live.recordLedger, beforeEvents, await safeEvents(logFile))
           }
           else await applyRebuild(logFile, live)
@@ -1568,24 +1547,6 @@ export function apply(ctx, config = {}) {
     } finally {
       state.running = false
     }
-  }
-
-  if (resolved.enabled && resolved.watchCompaction !== false) {
-    // 事件驱动：压缩发生就知道，不用等全量扫描。
-    ctx.effect(() => {
-      const stops = []
-      try {
-        stops.push(watchSessions(resolved.sessionsRoot, (logFile) => {
-          void onSessionTouch(logFile, resolved, ctx.logger ?? {})
-        }, { debounceMs: resolved.watchDebounceMs, logger: ctx.logger ?? {} }))
-      } catch (error) {
-        if (typeof ctx.logger?.warn === 'function') ctx.logger.warn(`[dsh-log-trim] 监听未启动：${error instanceof Error ? error.message : String(error)}`)
-      }
-      stops.push(watchPending(resolved, ctx.logger ?? {}))
-      return () => {
-        for (const stop of stops) stop()
-      }
-    })
   }
 
   if (resolved.enabled && resolved.scanOnBoot) {
