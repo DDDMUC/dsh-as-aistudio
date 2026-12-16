@@ -1,6 +1,6 @@
 // dsh-delete-turn browser half, VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-delete-turn/src/client.js  (v0.4.2, sha256 4424358abb47c95c)
+// Source: ../dsh-delete-turn/src/client.js  (v0.4.5, sha256 38e4f6f08d3b046e)
 // Regenerate with `npm run vendor`; test/vendor-sync.test.js fails when this is stale.
 //
 // The component registers its factory with the host module loader; inside this
@@ -303,6 +303,17 @@ export default (require) => {
       '.dshdt-action:focus-visible{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:2px}',
       '.dshdt-action:disabled{cursor:default;opacity:.4}',
       '.dshdt-action svg{width:calc(16px + var(--dsh-content-font-delta,0px));height:calc(16px + var(--dsh-content-font-delta,0px))}',
+      // 用户消息的操作入口住在宿主 0.3.0 的 `conversation.chat.user-actions`
+      // 槽里 —— 和宿主自己的复制按钮同一个操作栏。尺寸/圆角跟宿主的
+      // MessageIconActions 对齐（28px、--dsw-radius-sm），不再是 DOM 注入那种
+      // 28px 圆。
+      '.dshdt-user-actions{display:inline-flex;align-items:center;gap:2px}',
+      '.dshdt-user-action{width:calc(28px + var(--dsh-content-font-delta,0px));height:calc(28px + var(--dsh-content-font-delta,0px));padding:6px;display:inline-flex;align-items:center;justify-content:center;border:none;border-radius:var(--dsw-radius-sm,8px);background:transparent;color:var(--dsw-alias-label-tertiary,#8a8f98);cursor:pointer;transition:background-color .12s,color .12s}',
+      '.dshdt-user-action:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.12));color:var(--dsw-alias-state-error-primary,#d54941)}',
+      '.dshdt-user-action:focus-visible{outline:2px solid var(--dsw-alias-button-primary-fill,#4d6bfe);outline-offset:2px}',
+      '.dshdt-user-action:disabled{cursor:default;opacity:.4}',
+      '.dshdt-user-action svg{width:calc(15px + var(--dsh-content-font-delta,0px));height:calc(15px + var(--dsh-content-font-delta,0px))}',
+      '.dshdt-user-turn:hover:not(:disabled){color:var(--dsw-alias-button-primary-fill,#4d6bfe)}',
       '.dshdt-action-host{display:inline-flex;align-items:center;justify-content:center}',
       '.dshdt-row{position:relative}',
       '.dshdt-floating{position:absolute;top:2px;right:6px;z-index:2;opacity:0;transition:opacity .12s}',
@@ -438,6 +449,21 @@ export default (require) => {
         fill: 'none',
         'aria-hidden': true,
         children: ICON_PATHS.map((d, index) =>
+          jsx('path', { d, stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round' }, index),
+        ),
+      })
+    }
+
+    // The turn-delete glyph (same paths as the DOM-injected button's markup):
+    // a centre rail with two arrows pointing at it.
+    function TurnIcon() {
+      return jsx('svg', {
+        width: 16,
+        height: 16,
+        viewBox: '0 0 16 16',
+        fill: 'none',
+        'aria-hidden': true,
+        children: TURN_ICON_PATHS.map((d, index) =>
           jsx('path', { d, stroke: 'currentColor', strokeWidth: 1.2, strokeLinecap: 'round', strokeLinejoin: 'round' }, index),
         ),
       })
@@ -907,15 +933,73 @@ export default (require) => {
     // Process group rows use the composite key `["process", anchorMemberKey,
     // part]` (ui-chat's ProcessState). The second element names the member node
     // the group is anchored to, which is the node the group row must follow.
+    /**
+     * 一行代表的**节点 key**。
+     *
+     * 宿主从 0.3.0-rc.1 起把「过程组」里的行拆成两层：`data-chat-flow-key` 变成
+     * 复合 key `[nodeKey, groupPart]`（思考、工具调用这些 `process` 部分都是这样），
+     * 而真正的节点 key 挪到了 `data-chat-node-key`。只用 flow-key 去找快照节点，
+     * 过程行一律查不到 —— 于是删除之后它们既不隐藏、也没有按钮，就留在屏幕上
+     * （issue #10：删掉回复，它前面的思考还在）。
+     *
+     * 旧宿主没有 `data-chat-node-key`，这时回落到 flow-key，两边都成立。
+     *
+     * @param {Element} row - 转录里的一行。
+     * @returns {string|null} 节点 key；两样都没有时为 null。
+     */
+    function nodeKeyOf(row) {
+      if (row === null || typeof row.getAttribute !== 'function') return null
+      const nodeKey = row.getAttribute('data-chat-node-key')
+      if (typeof nodeKey === 'string' && nodeKey !== '') return nodeKey
+      const flowKey = row.getAttribute('data-chat-flow-key')
+      if (typeof flowKey === 'string' && flowKey !== '') return flowKey
+      return null
+    }
+
+    /**
+     * 复合 key 指向的那个节点 key。
+     *
+     * 两种形状都认：
+     *   - 旧宿主：`["process", "<memberKey>", "<part>"]`，锚点在第 2 项；
+     *   - 0.3.0 起：`["<nodeKey>", "<groupPart>"]`，锚点在第 1 项。
+     *
+     * 只认旧形状时，新版过程行（思考、工具调用）全部解析不出来，删除之后
+     * 它们留在原地 —— 那正是 issue #10 看到的现象。
+     *
+     * @param {string} key - 行上的 flow/group key。
+     * @returns {string|undefined} 锚点节点 key；不是复合 key 时为 undefined。
+     */
     function groupAnchorKey(key) {
-      if (!key.startsWith('["process"')) return undefined
+      if (typeof key !== 'string' || !key.startsWith('[')) return undefined
+      let parsed
       try {
-        const parsed = JSON.parse(key)
-        if (Array.isArray(parsed) && parsed[0] === 'process' && typeof parsed[1] === 'string') return parsed[1]
+        parsed = JSON.parse(key)
       } catch {
         // not a composite key
+        return undefined
+      }
+      if (!Array.isArray(parsed)) return undefined
+      // 旧形状：["process", memberKey, part]
+      if (parsed[0] === 'process' && typeof parsed[1] === 'string') return parsed[1]
+      // 0.3.0 起：["<nodeKey>", "<groupPart>"]
+      if (parsed.length === 2 && typeof parsed[0] === 'string' && parsed[0] !== '' && typeof parsed[1] === 'string') {
+        return parsed[0]
       }
       return undefined
+    }
+
+    /**
+     * 这一行是不是宿主画的「过程组外壳」（`data-step-process` / `data-chat-group-key`）。
+     *
+     * 外壳自己不带节点，所以既查不到快照、也不该有按钮；它该跟着自己那一组的
+     * 成员一起消失。
+     *
+     * @param {Element} row - 转录里的一行。
+     * @returns {boolean} 是过程组外壳时为 true。
+     */
+    function isProcessGroupSeat(row) {
+      if (row === null || typeof row.getAttribute !== 'function') return false
+      return row.getAttribute('data-chat-group-key') !== null || row.getAttribute('data-step-process') !== null
     }
 
     // Other producers can rewrite a message in place through a replacement
@@ -999,6 +1083,12 @@ export default (require) => {
     let rowActions = new WeakMap()
     let thinkActions = new WeakMap()
 
+    // 宿主 0.3.0 起给「开启一轮的用户消息」提供了官方操作槽
+    // `conversation.chat.user-actions`。它存在时，用户消息的「删除这条消息 /
+    // 删除这一轮」由槽渲染（宿主自己的操作栏里），DOM 注入的主机只保留多选框。
+    // 由 `apply()` 里的 slots.inject 回调设置：槽的声明出现时 true，收回时 false。
+    let userActionsSlotActive = false
+
     /** The namespace every node this plugin creates carries in its class list. */
     const OWN_CLASS_PREFIX = 'dshdt-'
 
@@ -1026,8 +1116,9 @@ export default (require) => {
      * picked up, and `applyDom` writes into that same subtree. Re-appending an
      * injected host is a childList change, so the observer hands the plugin back
      * its own write: every pass schedules the next one and the loop never ends.
-     * Measured on a 176-step transcript: one core at 100%, ~320 host moves and
-     * ~200 style recalculations per second, frame rate down from 62 to 11.
+     * Measured on a long idle transcript: one core pegged, host moves and style
+     * recalculations in the hundreds per second, frame rate collapsing to single
+     * digits.
      *
      * A batch with no records carries no news and is left to the caller, which
      * keeps a hand-driven pass working; a batch that names any host node is
@@ -1504,8 +1595,8 @@ export default (require) => {
       // (not from DOM heights) so it is stable across the pass.
       const contentTurns = new Set()
       for (const row of rows) {
-        const key = row.getAttribute('data-chat-flow-key')
-        if (!key) continue
+        const key = nodeKeyOf(row)
+        if (key === null) continue
         const node = snapshot.nodes.get(key)
         if (!node || !CONTENT_KINDS.has(node.kind)) continue
         const turn = row.getAttribute('data-chat-turn')
@@ -1518,8 +1609,8 @@ export default (require) => {
 
       for (const row of rows) {
         if (!(row instanceof HTMLElement)) continue
-        const key = row.getAttribute('data-chat-flow-key')
-        if (!key) continue
+        const key = nodeKeyOf(row)
+        if (key === null) continue
         // A deletion opens a bookkeeping turn to host its empty carrier; the
         // host still draws a process row for it, so hide the whole turn.
         const turn = row.getAttribute('data-chat-turn')
@@ -1531,6 +1622,17 @@ export default (require) => {
         }
         let node = snapshot.nodes.get(key)
         if (!node) {
+          // 过程组的外壳自己没有节点。它该跟着「这一轮还剩不剩内容行」走：
+          // 删掉一轮的回复之后，外壳里包着的过程行都没了，壳还在屏幕上就是
+          // 一条孤零零的「思考过程」横条（issue #10 的残影之一）。
+          if (isProcessGroupSeat(row)) {
+            const seatTurn = row.getAttribute('data-chat-turn')
+            if (seatTurn !== null && seatTurn !== '') {
+              setRowHidden(row, !contentTurns.has(seatTurn), animate)
+            }
+            removeRowAction(row)
+            continue
+          }
           const flowKind = row.getAttribute('data-chat-flow-kind')
           const userish = flowKind === null || flowKind === '' || USERISH_FLOW_KINDS.has(flowKind)
           if (userish) node = nodeFromKey(key, view)
@@ -1579,7 +1681,19 @@ export default (require) => {
         const turnTarget =
           deletable && turnTargetFor(node) !== null && view.turnSeqs.has(target.seq) ? liveTarget(turnTargetFor(node), view.edits) : null
         const pickTarget = target !== null ? target : deletable ? replyPick : null
-        if (deletable && pickTarget !== null) injectRowAction(row, node, target, turnTarget, view, controller, t, pickTarget)
+        // Host 0.3.0+ 的 `conversation.chat.user-actions` 槽已经渲染了用户消息的
+        // 两个删除入口（见 UserAction）。DOM 注入的 host 这时只留多选框：target
+        // 传 null 走 badgeOnly 那条路（CSS 隐藏 .dshdt-action/.dshdt-turn，复选框
+        // 照常工作）。宿主不画这个槽的情形（data.messageId 缺）仍然走老路径。
+        const slotOwnsUser =
+          userActionsSlotActive === true &&
+          node.kind === 'user' &&
+          node.data !== null &&
+          typeof node.data === 'object' &&
+          node.data.messageId !== undefined
+        const domTarget = slotOwnsUser ? null : target
+        const domTurnTarget = slotOwnsUser ? null : turnTarget
+        if (deletable && pickTarget !== null) injectRowAction(row, node, domTarget, domTurnTarget, view, controller, t, pickTarget)
         else {
           removeRowAction(row)
           debugSkip(key, row, hidden ? 'hidden' : target === null ? 'no-target' : !covered ? 'not-covered' : 'not-deletable')
@@ -1588,7 +1702,7 @@ export default (require) => {
         // sit on the row rather than the host, and a pass that finds them
         // already set must not touch the attribute. (Measured as the LAST
         // remaining source of idle mutations: 130 rows x 1 write per pass.)
-        if (deletable && target !== null && turnTarget !== null) {
+        if (deletable && domTarget !== null && domTurnTarget !== null) {
           if (row.dataset.dshdtTurn !== '1') row.dataset.dshdtTurn = '1'
         } else if (row.dataset.dshdtTurn !== undefined) {
           delete row.dataset.dshdtTurn
@@ -1953,6 +2067,58 @@ export default (require) => {
       })
     }
 
+    /**
+     * 用户消息的删除入口 —— 挂在宿主 0.3.0 起的 `conversation.chat.user-actions`
+     * 槽上（list，scope session，ownerProps `{ messageId }`）。
+     *
+     * 槽由宿主渲染在它自己的操作栏里（复制按钮后），所以这里不需要 DOM 注入去猜
+     * `[class*="_actions"]` / `.mtx-actions` 之类的落点 —— 别的插件 shadow 了
+     * user 行（dsh-plugin-message-edit 就是）也不会丢（issue #3）。
+     *
+     * 槽只给 messageId（= `event.data.id`）。服务端的 `resolveTargetSeq` 本来
+     * 就认 `{ mode, messageId }` 这种目标，`turnIndex` 会再算它属于哪一轮；所以
+     * 这里直接用 messageId 表达目标，不需要 seq。
+     *
+     * 门和 DOM 路径的 `rowDeletable` 一致：状态还没载入完先给；载入后只给「还在
+     * 表面上的」消息（`view.ids` 只收 surface 事件）。比快照还新的消息要等下一次
+     * /state —— DOM pass 看到 maxSeq > surfaceThrough 会自己 requestRefresh。
+     */
+    function UserAction({ messageId, useDeletion, controller, t }) {
+      const view = useDeletion((state) => state)
+      const ids = view.ids !== null && typeof view.ids === 'object' ? view.ids : undefined
+      const seq = ids !== undefined && typeof ids[messageId] === 'number' ? ids[messageId] : undefined
+      if (view.surfaceReady === true && seq === undefined) return null
+      const pending = view.pending === true
+      const messageLabel = t('action.tooltip.message')
+      const turnLabel = t('action.tooltip.turn')
+      const turnable = seq !== undefined && view.turnSeqs.has(seq)
+      return jsxs('span', {
+        className: 'dshdt-user-actions',
+        children: [
+          jsx('button', {
+            type: 'button',
+            className: 'dshdt-user-action dshdt-user-message',
+            'aria-label': messageLabel,
+            title: messageLabel,
+            disabled: pending,
+            onClick: () => controller.trigger({ mode: 'message', messageId }),
+            children: jsx(TrashIcon, {}),
+          }),
+          turnable
+            ? jsx('button', {
+                type: 'button',
+                className: 'dshdt-user-action dshdt-user-turn',
+                'aria-label': turnLabel,
+                title: turnLabel,
+                disabled: pending,
+                onClick: () => controller.trigger({ mode: 'turn', messageId }),
+                children: jsx(TurnIcon, {}),
+              })
+            : null,
+        ],
+      })
+    }
+
     // The multi-select bar. Fixed placement keeps it out of the slot's layout:
     // `conversation.input.overlay` is drawn over the composer, so an in-flow bar
     // would push the input area around (and re-measure it) on every toggle.
@@ -2241,6 +2407,32 @@ export default (require) => {
           AssistantAction,
         ),
       )
+
+      // 宿主 0.3.0 起提供「用户消息操作槽」：`conversation.chat.user-actions`
+      // （list，scope session，ownerProps `{ messageId }`）。它渲染在宿主自己的
+      // 操作栏里（复制按钮后），用户消息的删除按钮因此不必再靠 DOM 注入去猜落点
+      // —— 这正是 issue #3（别的插件 shadow 了 user 行之后按钮跑偏）的根治。
+      //
+      // 槽不存在时（0.3.0 以前）`ctx.slots.inject` 的回调永远不执行，DOM 注入的
+      // 老落点原样保留，两个版本都成立。槽出现时置标志，让 applyDom 把用户行的
+      // DOM 按钮让出来（只留多选框），避免同一条消息出现两个删除按钮。
+      ctx.slots.inject('conversation.chat.user-actions', () => {
+        userActionsSlotActive = true
+        const dispose = ctx.slots.register(
+          {
+            name: 'conversation.chat.user-actions',
+            id: 'delete-turn',
+            order: 40,
+            locale: NS,
+            inject: (sessionId) => ({ hooks: { deletion: controllerFor(sessionId) }, controller: controllerFor(sessionId) }),
+          },
+          UserAction,
+        )
+        return () => {
+          userActionsSlotActive = false
+          dispose()
+        }
+      })
 
       // The always-visible door into multi-select, beside the Session utilities.
       ctx.slots.inject('conversation.session.header.utilities', () =>

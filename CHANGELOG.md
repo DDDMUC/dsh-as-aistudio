@@ -4,6 +4,51 @@
 
 ## 中文
 
+**0.6.11** —— 组件跟进：`dsh-delete-turn` 0.4.5 —— 用户消息的删除入口改走宿主 0.3.0 的官方槽（issue #3）。
+
+- `dsh-delete-turn` 0.4.4 → **0.4.5**：用户消息的删除按钮改挂到宿主 0.3.0-rc.1 起的
+  `conversation.chat.user-actions` 槽（list，scope session，ownerProps `{ messageId }`），
+  由宿主渲染在它自己的操作栏里（复制按钮后）。
+  - 以前靠 DOM 注入找 `[class*="_actions"]` 落点 —— 别的插件 shadow 了 user 行
+    （`dsh-plugin-message-edit` 就是）时匹配不上，按钮就悬浮到行右上角（issue #3）。
+  - `view.ids` 里查得到且 `view.surface` 包含它的消息，渲染「删除这条消息」「删除
+    这一轮」两个按钮；目标直接用 `{ mode, messageId }`（服务端本来就按 messageId 解析）。
+  - 槽存在时 DOM 注入的用户行只保留多选框，不会出现两个删除按钮；槽不存在（0.3.0 之前）
+    或声明被收回时，老路径原样生效。
+- 其它组件不变：`dsh-log-trim` 0.8.7、`dsh-edit-turn` 0.6.10、`dsh-rerun-turn` 0.3.4、
+  `dsh-fork-anywhere` 0.6.4、`dsh-markdown-bubble` 0.2.1、`dsh-bare-preset` 0.2.1。
+
+**0.6.10** —— 组件跟进：`dsh-log-trim` 0.8.7（窗口对切 + 历史切片）、`dsh-edit-turn` 0.6.10、`dsh-delete-turn` 0.4.4、`dsh-rerun-turn` 0.3.4。
+
+- `dsh-log-trim` 0.8.5 → 0.8.7：
+  - **窗口对切**：带检查点的窗口不少于 4 就切——偶数留 2 窗、奇数留 3 窗；被切掉的
+    窗口每 2 窗写一份 `<日志>.h-NNN` 历史切片（宿主不读、永不删除）。
+  - **切不动时结构重建**：`lib/window-reshape.js` 在 turn/start 处切，补回 replace
+    端点 / 继承标记 / 工具生命周期 / 压缩组，保序重编号；模型视图逐条不变、宿主校验通过。
+  - **压缩驱动**：日志一变就解尾帧数新的 `compaction/end`，到 ≥4 窗且没被锁住立即切；
+    被锁的进待办等解锁。
+  - **判定只看窗口**：窗口模式不再受条数 / 占比 / 体积阈值阻挡。
+  - 还原能力在库里（`lib/window-restore.js`），插件只自动拆分，暂不接入口。
+- `dsh-edit-turn` 0.6.6 → 0.6.10 与 `dsh-delete-turn` 0.4.2 → 0.4.4：
+  **长 session id 不再被拒**——session id 上限从 128 放宽到 254（与宿主 `encodeSegment`
+  的字符集一致）；`dpr-…` 这类 150–250 字符的会话能正常编辑 / 删除。
+- `dsh-rerun-turn` 0.3.2 → 0.3.4：peer 依赖范围补上 `^0.3.0-rc.1`（0.3.x 宿主装得上了）。
+
+**0.6.9** —— 组件跟进：`dsh-delete-turn` 0.4.2（三个修复）、`dsh-fork-anywhere` 0.6.4。
+
+- `dsh-delete-turn` 0.3.3 → 0.4.2，带三个修复：
+  - **删除之后上下文水位真的下降**：以前只写替换载体不写计量事件，宿主那套影子价格
+    协议就一分不扣，被删的那段 token 永远留在运行总额里。现在影子价格与载体同一次
+    原子提交落地，中途失败不会留下「有价格没载体」的半截状态。
+  - **`clear()` 真的取消已排队的帧**：以前只把句柄置空，队列里的回调照样跑，于是
+    切换会话时会出现「队列里两个回调、只剩一个句柄」，另一个再也取消不掉。
+  - **空闲会话不再持续写 DOM**：兜底 pass 每一趟都无条件写属性，即使值没变化 ——
+    `classList.add` 一个已存在的 token、`setAttribute` 一个相同的值都会产生 mutation
+    记录。现在改成先比较再写，兜底间隔也从 2 秒放到 15 秒。挂着会话不操作时不再
+    烧 CPU。
+- `dsh-fork-anywhere` 0.6.3 → 0.6.4 一并钉齐。
+- 版本号、`package.json` 里的依赖声明与 bundle 内嵌的版本三者对齐。
+
 **0.6.8** —— 组件跟进：`dsh-log-trim` 0.8.5、`dsh-edit-turn` 0.6.6。
 
 - 压缩内核注释里原有的 42 处「实测」夹着具体会话的 UUID 前 8 位、事件条数、seq 号；

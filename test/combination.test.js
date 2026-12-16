@@ -789,6 +789,9 @@ test('with all four loaded the registrations match the section-2 allocation tabl
     // branch, so the pencil has nowhere else to live. Order 40 keeps it after the
     // shipped turnTail contributors (schedule is 20).
     'conversation.chat.turnTail | edit-turn-tail | 40',
+    // dsh-delete-turn 0.4.5 起，用户消息的删除入口走宿主 0.3.0 的官方
+    // conversation.chat.user-actions 槽（issue #3：不再靠 DOM 注入猜落点）。
+    'conversation.chat.user-actions | delete-turn | 40',
     'conversation.input.overlay | delete-turn | 8',
     'conversation.input.overlay | edit-turn | 9',
     'conversation.input.overlay | rerun-turn | 10',

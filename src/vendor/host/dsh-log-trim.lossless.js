@@ -1,6 +1,6 @@
 // dsh-log-trim host half (dsh-log-trim.lossless.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-log-trim/lib/lossless.js  (v0.8.5, sha256 fddb9674badc6568)
+// Source: ../dsh-log-trim/lib/lossless.js  (v0.8.7, sha256 2f1ec587fa85895a)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the
@@ -324,63 +324,6 @@ export async function applyStreamOnly(logFile, keepTurns, options = {}) {
     record: options.record !== false,
   })
   return { events: stripped.stripped, before: original.compressedBytes, after: beforeBytes, backup: backup.slice(backup.lastIndexOf('.precompact-') + 1) }
-}
-
-/**
- * 折叠：把 edit / rerun / delete 留下的载体就地落实、删掉，再按表面重写一份。
- *
- * 与 `applyRebuild` 同一条安全线：先写暂存、过宿主的九项校验，验不过一个字节都不写；
- * 通过了先复制备份再替换。
- *
- * @param {string} logFile - 日志路径。
- * @param {object} config - 解析后的配置（只用 `backupKeep`）。
- * @returns {Promise<object>} 结果摘要。
- */
-export async function applyFlatten(logFile, config) {
-  const original = await readLogAsync(logFile)
-  // 动态导入：flatten 依赖本文件的 rebuildSurface，静态导入会形成环。
-  const { flattenHistory } = await import('./dsh-log-trim.flatten.js')
-  const { stripOldStreams } = await import('./dsh-log-trim.vendor.compact-session.mjs')
-  const flattened = flattenHistory(original.events)
-  const stats = flattened.folded
-  // 与窗口裁剪同一条规则：只留最近几轮的流式回放记录，更早的删掉。
-  const stripped = stripOldStreams(flattened.events, 0)
-  const folded = stripped.events
-  assertGoalEventsKept(original.events, folded)
-  if (stats.edits + stats.reruns + stats.deletes === 0) {
-    throw new Error('没有需要折叠的编辑/重跑/删除记录')
-  }
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-  const backup = `${logFile}.precompact-${stamp}`
-  const staging = `${logFile}.staging-${stamp}`
-  await fs.promises.writeFile(staging, await encodeLogAsync(seededHeaderFor(original.header, folded), folded))
-  const { verifyLog } = await import('./dsh-log-trim.verify-session-log.mjs')
-  const verified = await verifyLog(staging)
-  if (!verified.ok) {
-    await fs.promises.rm(staging, { force: true })
-    const failed = (verified.checks || []).filter((check) => !check.ok).slice(0, 3)
-    throw new Error('折叠结果没通过宿主校验，未写入：' + failed.map((check) => check.name + '：' + check.detail).join('；'))
-  }
-  const beforeBytes = fs.statSync(staging).size
-  await commitTrim({
-    staging,
-    backup,
-    summary: {
-      backup,
-      before: { events: original.events.length, bytes: original.compressedBytes },
-      after: { events: folded.length, bytes: beforeBytes },
-      dropped: original.events.length - folded.length,
-    },
-  }, logFile)
-  recordFor(logFile, 'flatten', original.events, folded, { bytesBefore: original.compressedBytes, bytesAfter: beforeBytes, record: config?.recordLedger !== false })
-  return {
-    mode: 'flatten',
-    before: { events: original.events.length, bytes: original.compressedBytes, windows: 0 },
-    after: { events: folded.length, bytes: beforeBytes },
-    dropped: original.events.length - folded.length,
-    folded: { ...stats, streamStripped: stripped.stripped },
-    backup: backup.slice(backup.lastIndexOf('.precompact-') + 1),
-  }
 }
 
 /**
