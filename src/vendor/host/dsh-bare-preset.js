@@ -1,6 +1,6 @@
 // dsh-bare-preset host half (dsh-bare-preset.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-bare-preset/lib/index.js  (v0.2.1, sha256 85ec7f01c8bacc53)
+// Source: ../dsh-bare-preset/lib/index.js  (v0.2.2, sha256 85ec7f01c8bacc53)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 /**
  * bare-preset（宿主）—— 把「裸模模式」这个 agent 预设置成一个插件。

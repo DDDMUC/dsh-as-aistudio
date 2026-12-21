@@ -4,6 +4,12 @@
 
 ## 中文
 
+**0.6.12** —— 组件跟进：`dsh-bare-preset` 0.2.2。
+
+- `dsh-bare-preset` 0.2.1 → 0.2.2：只改了版本号与 README（0.2.1 的 keepTools 白名单
+  已经在 0.6.11 的 vendor 里），所以代码没变；这一版只是让 `versions.json` 与源仓库对齐、
+  `verify:vendor` / sync 测试重新通过。
+
 **0.6.11** —— 组件跟进：`dsh-delete-turn` 0.4.5 —— 用户消息的删除入口改走宿主 0.3.0 的官方槽（issue #3）。
 
 - `dsh-delete-turn` 0.4.4 → **0.4.5**：用户消息的删除按钮改挂到宿主 0.3.0-rc.1 起的
