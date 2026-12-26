@@ -39,10 +39,10 @@ test('the package declares the bundle and client contract', () => {
   assert.equal(manifest.name, STUDIO_ID)
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml')
   assert.equal(manifest.dsh.client.platform, 'web')
-  // The loader only reads the top-level field, including the prerelease suffix.
-  assert.equal(manifest.engines.dsh, '0.4.0-alpha.1')
+  // The loader reads only the top-level semver range, including prereleases.
+  assert.equal(manifest.engines.dsh, '^0.4.0-alpha.1')
   assert.equal(manifest.dsh.engines, undefined)
-  assert.deepEqual(Object.keys(manifest.dsh.compatibility.dshReleases), [manifest.engines.dsh])
+  assert.deepEqual(Object.keys(manifest.dsh.compatibility.dshReleases), ['0.4.0-alpha.1', '0.4.0-alpha.2'])
   assert.equal(manifest.exports['.'], './src/index.js')
   assert.equal(manifest.exports['./client'], './src/client.js')
 })
