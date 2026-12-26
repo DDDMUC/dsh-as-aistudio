@@ -1,6 +1,6 @@
 // dsh-log-trim host half (dsh-log-trim.window-reshape.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-log-trim/lib/window-reshape.js  (v0.8.7, sha256 2db1eb76fae07b20)
+// Source: ../dsh-log-trim/lib/window-reshape.js  (v0.8.8, sha256 2db1eb76fae07b20)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the

@@ -1,6 +1,6 @@
 // dsh-log-trim host half (dsh-log-trim.roots.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-log-trim/lib/roots.js  (v0.8.7, sha256 028d9c12a395aaab)
+// Source: ../dsh-log-trim/lib/roots.js  (v0.8.8, sha256 da062343c1e9c71b)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the
@@ -95,7 +95,7 @@ export function listCurrentLogs(root) {
     const workspaceDir = path.join(root, workspace)
     let sessions = []
     try {
-      if (!fs.statSync(workspaceDir).isDirectory()) continue
+      if (!fs.lstatSync(workspaceDir).isDirectory()) continue
       sessions = fs.readdirSync(workspaceDir)
     } catch {
       continue
@@ -104,13 +104,14 @@ export function listCurrentLogs(root) {
       const dir = path.join(workspaceDir, sessionId)
       let names = []
       try {
-        if (!fs.statSync(dir).isDirectory()) continue
+        if (!fs.lstatSync(dir).isDirectory()) continue
         names = fs.readdirSync(dir)
       } catch {
         continue
       }
       for (const name of names) {
-        if (isCurrentLog(name)) out.push(path.join(dir, name))
+        const file = path.join(dir, name)
+        if (isCurrentLog(name) && fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) out.push(file)
       }
     }
   }
@@ -135,7 +136,7 @@ export function listLegacy(root) {
     const workspaceDir = path.join(root, workspace)
     let sessions = []
     try {
-      if (!fs.statSync(workspaceDir).isDirectory()) continue
+      if (!fs.lstatSync(workspaceDir).isDirectory()) continue
       sessions = fs.readdirSync(workspaceDir)
     } catch {
       continue
@@ -144,7 +145,7 @@ export function listLegacy(root) {
       const dir = path.join(workspaceDir, sessionId)
       let names = []
       try {
-        if (!fs.statSync(dir).isDirectory()) continue
+        if (!fs.lstatSync(dir).isDirectory()) continue
         names = fs.readdirSync(dir)
       } catch {
         continue
@@ -155,7 +156,8 @@ export function listLegacy(root) {
         const full = path.join(dir, name)
         let stat
         try {
-          stat = fs.statSync(full)
+          stat = fs.lstatSync(full)
+          if (!stat.isFile()) continue
         } catch {
           continue
         }

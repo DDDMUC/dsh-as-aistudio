@@ -1,6 +1,6 @@
 // dsh-edit-turn browser half, VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-edit-turn/lib/client.js  (v0.6.10, sha256 938e658f5787a2e0)
+// Source: ../dsh-edit-turn/lib/client.js  (v0.6.11, sha256 d46eff79bd87c9b0)
 // Regenerate with `npm run vendor`; test/vendor-sync.test.js fails when this is stale.
 //
 // The component registers its factory with the host module loader; inside this
@@ -35,7 +35,7 @@ export default (require) => {
     const RERUN_PREFIX = '/dsh-rerun-turn'
 
     /** Keep in sync with package.json and lib/index.js. */
-    const PLUGIN_VERSION = '0.5.16'
+    const PLUGIN_VERSION = '0.6.11'
 
     // --- copy -----------------------------------------------------------------
 
@@ -5037,6 +5037,15 @@ export default (require) => {
 
     // --- react entries --------------------------------------------------------
 
+    // Rows can be virtualised or replaced with their entire container. Look at
+    // the changed branches, never probe the document to find the current flow.
+    // The node slot also hosts projected reply text outside a mounted row.
+    const CHAT_CONTENT = '[data-chat-flow-key],[data-slot="conversation.chat.node"]'
+    const INJECTED = OWN_NODE_SELECTOR + ',.dshet-action,[data-dsrr-action-host],[data-dsrr-action],[data-dsrr-frozen],[data-dshdt-action-host],[data-dshdt-action]'
+    function branchMatches(node, selector) {
+      return node.matches?.(selector) || (node.children?.length > 0 && node.querySelector(selector) !== null)
+    }
+
     function OverlayEntry({ useChat, useEditTurn, controller, t }) {
       const snapshot = typeof useChat === 'function' ? useChat((state) => state) : undefined
       const view = useEditTurn((state) => state)
@@ -5148,49 +5157,56 @@ export default (require) => {
 
       useBrowserLayoutEffect(() => {
         if (snapshot === undefined) return undefined
-        let scheduled = false
+        let scheduled = null
         const run = () => {
-          scheduled = false
+          scheduled = null
           // Always the CURRENT view: this callback can outlive the render that
           // created it, and a pass carrying an older view un-hid a collapsed
           // row - the original bubble reappeared beside the revision bubble.
           const live = typeof controller.getSnapshot === 'function' ? controller.getSnapshot() : view
           applyDom(snapshot, live, controller, t)
+          // Don't feed our own synchronous repairs (including text patches in
+          // host-owned blocks) back into a second pass.
+          observer.takeRecords?.()
         }
-        run()
         const observer = new MutationObserver((records) => {
-          // Our own editor writes attributes and text while the user types;
-          // feeding those back into a full document pass is what made typing
-          // and streaming compete for the same frames.
           let relevant = false
-          let lostOurAction = false
           for (const record of records) {
-            const target = record.target
-            if (target !== null && target !== undefined && typeof target.closest === 'function' && target.closest('.dshet-layer') !== null) continue
-            relevant = true
-            if (record.removedNodes && record.removedNodes.length > 0) {
-              for (const node of record.removedNodes) {
-                if (node === null || node === undefined) continue
-                if (typeof node.closest === 'function' && node.closest('.dshet-action') !== null) lostOurAction = true
-                else if (typeof node.querySelector === 'function' && node.querySelector('.dshet-action') !== null) lostOurAction = true
+            if (record.target.closest(INJECTED)) continue
+            if (record.type === 'attributes') {
+              relevant = true // The host reused a row with a different flow key.
+              continue
+            }
+            const inChat = record.target.closest(CHAT_CONTENT)
+            for (const node of record.removedNodes) {
+              if (!inChat && !branchMatches(node, CHAT_CONTENT)) continue
+              // A later record in the same batch may be the one that lost a
+              // pencil. Repair it before paint, superseding any queued pass.
+              if (!node.isConnected && branchMatches(node, '.dshet-action')) return run()
+              if (!node.matches?.(INJECTED)) relevant = true
+            }
+            if (!relevant) {
+              for (const node of record.addedNodes) {
+                if (node.matches?.(INJECTED)) continue
+                if (inChat || branchMatches(node, CHAT_CONTENT)) {
+                  relevant = true
+                  break
+                }
               }
             }
-            break
           }
-          if (!relevant) return
-          // The host rebuilt a row and our button went with it: put it back in
-          // the same task instead of waiting a frame for the rAF pass.
-          if (lostOurAction) {
-            scheduled = false
-            run()
-            return
+          if (!relevant || scheduled !== null) return
+          const flush = () => {
+            if (scheduled === flush) run()
           }
-          if (scheduled) return
-          scheduled = true
-          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run)
-          else window.setTimeout(run, 16)
+          scheduled = flush
+          if (typeof requestAnimationFrame === 'function') requestAnimationFrame(flush)
+          else window.setTimeout(flush, 16)
         })
-        observer.observe(document.body, { childList: true, subtree: true })
+        run()
+        observer.observe(document.body, {
+          childList: true, subtree: true, attributes: true, attributeFilter: ['data-chat-flow-key'],
+        })
         // This effect re-runs whenever the view changes, and its cleanup runs
         // first every time; only a REAL unmount means the conversation view
         // went away (switching to Settings, say) and the editor has to go with
@@ -5201,6 +5217,7 @@ export default (require) => {
           controller.clearTimer = null
         }
         return () => {
+          scheduled = null
           observer.disconnect()
           if (controller.clearTimer !== null) window.clearTimeout(controller.clearTimer)
           controller.clearTimer = window.setTimeout(() => {

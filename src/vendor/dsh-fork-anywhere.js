@@ -1,6 +1,6 @@
 // dsh-fork-anywhere browser half, VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-fork-anywhere/src/client.js  (v0.6.4, sha256 f5536283f9d42351)
+// Source: ../dsh-fork-anywhere/src/client.js  (v0.6.5, sha256 fa3c8aaabd60d8e4)
 // Regenerate with `npm run vendor`; test/vendor-sync.test.js fails when this is stale.
 //
 // The component registers its factory with the host module loader; inside this
@@ -11,7 +11,7 @@ export default (require) => {
     const react = require('react')
 
     const NS = 'dsh-fork-anywhere'
-    const PLUGIN_VERSION = '0.6.4'
+    const PLUGIN_VERSION = '0.6.5'
     /** Own node namespace: only elements carrying it are ever removed (I3). */
     const HOST_ATTR = 'data-dsfa-host'
     const HOST_SELECTOR = '[data-dsfa-host="1"]'
@@ -242,6 +242,16 @@ export default (require) => {
       if (tag !== null) tag.remove()
     }
 
+    // Opt in with localStorage.setItem('dsh-fork-anywhere/debug', '1') and reload.
+    // Read once per factory, never once per streamed update. Denied storage is OFF.
+    const DEBUG = (() => {
+      try {
+        return globalThis.localStorage?.getItem('dsh-fork-anywhere/debug') === '1'
+      } catch {
+        return false
+      }
+    })()
+
     /** Key the plugin publishes its state under, so a missing row can be read off disk. */
     const STATUS_KEY = 'dsh-fork-anywhere/status'
 
@@ -254,6 +264,7 @@ export default (require) => {
      * @param patch - fields to merge into the stored record.
      */
     function publishStatus(patch) {
+      if (!DEBUG) return
       try {
         const store = typeof localStorage === 'undefined' ? null : localStorage
         if (store === null || store === undefined || typeof store.setItem !== 'function') return
@@ -266,6 +277,7 @@ export default (require) => {
         }
         store.setItem(STATUS_KEY, JSON.stringify({ ...current, ...patch, version: PLUGIN_VERSION, at: Date.now() }))
         // 独立日志键：渲染会重写 STATUS_KEY，改名与扫描的痕迹需要一个不被覆盖的地方。
+        if (typeof patch.renameStep !== 'string' || patch.renameStep === '') return
         const logKey = 'dsh-fork-anywhere/log'
         let log = []
         try {
@@ -274,7 +286,7 @@ export default (require) => {
         } catch {
           log = []
         }
-        if (Array.isArray(log) && typeof patch.renameStep === 'string' && patch.renameStep !== '') {
+        if (Array.isArray(log)) {
           log.push({ at: Date.now(), version: PLUGIN_VERSION, step: patch.renameStep, detail: patch.renameDetail === undefined ? null : String(patch.renameDetail), child: patch.renameChild === undefined ? null : patch.renameChild })
           store.setItem(logKey, JSON.stringify(log.slice(-80)))
         }
@@ -736,14 +748,6 @@ function removeHost(row) {
       let pending = new Set()
       /** Set when the next pass has to look at the whole container. */
       let needsFull = true
-      // Set once per pass: another plugin's visible row means this one must stand
-      // down instead of drawing a second action for the same compaction.
-      /** The reference plugin renders the compaction row itself when installed. */
-      let foreignRowPresent = false
-      /** Rows that hold a compaction card, found by the card's own markup. */
-      const cardRows = new Map()
-      /** One action row per card, moved between the card and the group header. */
-      /** Set when an added subtree looks like it may hold a compaction card. */
       /** Pending frame handle, 0 when nothing is scheduled. */
       let scheduled = 0
       let observer = null
@@ -870,12 +874,7 @@ function removeHost(row) {
       function decorate(row, nodes, snapshot) {
         const kind = row.getAttribute('data-chat-flow-kind')
         const key = nodeKeyOfRow(row)
-        const status = live === null || live === undefined ? undefined : live.diagnose
-        if (status !== undefined && status !== null) {
-          status.rows += 1
-          status.kinds.set(String(kind), (status.kinds.get(String(kind)) === undefined ? 0 : status.kinds.get(String(kind))) + 1)
-          if (String(key).indexOf('compact') >= 0) status.compactionish += 1
-        }
+        if (live.diagnose) live.diagnose.rows += 1
         const signature = String(sessionId) + '|' + String(key)
         // Compaction rows are transcript nodes now; a card row carries nothing here.
         if (COMPACTION_KINDS.has(kind)) return false
@@ -968,37 +967,21 @@ function removeHost(row) {
         const batch = pending
         pending = new Set()
         const started = clock()
-        // One query per pass, never per row: a visible foreign row decides whether
-        // this plugin stands down.
-        // Only a *visible* foreign row replaces ours: the reference plugin's row can
-        // sit inside a collapsed group, and standing down for an invisible one would
-        // leave the card with no action at all.
-        foreignRowPresent = false
-        if (live !== null && live !== undefined && live.diagnose !== undefined) live.diagnose.vendorRow = false
-        // The row this plugin registers as a transcript node counts too: when it is
-        // painted, the DOM fallback has nothing to add.
-        if (typeof root.querySelectorAll === 'function') {
-          for (const candidate of root.querySelectorAll('[data-dsfa-node-row]')) {
-            if ((typeof candidate.getClientRects !== 'function' || candidate.getClientRects().length > 0) && paintsVisibly(candidate)) {
-              foreignRowPresent = true
-              if (live !== null && live !== undefined && live.diagnose !== undefined) live.diagnose.vendorRow = true
-              break
-            }
-          }
-        }
-        if (foreignRowPresent !== true && typeof root.querySelectorAll === 'function') {
-          for (const candidate of root.querySelectorAll(FOREIGN_ROW_SELECTOR)) {
-            if (typeof candidate.getClientRects !== 'function' || candidate.getClientRects().length > 0) {
-              // The reference row reveals itself on hover for every row that is not
-              // the transcript tail (`data-dfac-reveal="hover"` + `opacity:0`). It
-              // occupies space, so a rect test alone would treat an invisible row as
-              // present and leave the card with no action at all.
-              if (paintsVisibly(candidate)) {
-                foreignRowPresent = true
-                if (live !== null && live !== undefined && live.diagnose !== undefined) live.diagnose.vendorRow = true
-                break
-              }
-            }
+        // Compaction actions are transcript nodes. Only the debug notice needs to
+        // distinguish a painted row from a collapsed or transparent one.
+        if (DEBUG && live.diagnose && typeof root.querySelectorAll === 'function') {
+          try {
+            const painted = (selector) => Array.prototype.some.call(root.querySelectorAll(selector),
+              (candidate) => isRendered(candidate) && paintsVisibly(candidate))
+            live.diagnose.vendorRow = painted('[data-dsfa-node-row]') || painted(FOREIGN_ROW_SELECTOR)
+            const tails = root.querySelectorAll('[data-turn-tail]')
+            publishStatus({
+              turnTails: tails.length,
+              turnTailValues: Array.from(tails, (el) => el.getAttribute('data-turn-tail')).join(','),
+              turnProcessValues: Array.from(root.querySelectorAll('[' + TURN_PROCESS_ATTR + ']'), (el) => el.getAttribute(TURN_PROCESS_ATTR)).join(','),
+            })
+          } catch {
+            live.diagnose.errors += 1
           }
         }
         for (const row of batch) {
@@ -1009,8 +992,6 @@ function removeHost(row) {
             console.warn('[dsh-fork-anywhere] row decoration failed:', error)
           }
         }
-        // Only when nothing at all carries the action yet (no card strip placed by
-        // the sweep above, and no other fork plugin's painted row).
         if (typeof live.sessions === 'function') {
           // Cosmetic clean-up only: never let it disturb the transcript.
           try {
@@ -1019,12 +1000,6 @@ function removeHost(row) {
             console.warn('[dsh-fork-anywhere] stale-input clean-up skipped:', error)
           }
           try {
-            const tails = typeof root.querySelectorAll === 'function' ? root.querySelectorAll('[data-turn-tail]') : []
-            publishStatus({
-              turnTails: tails.length,
-              turnTailValues: [].slice.call(tails).map((el) => el.getAttribute('data-turn-tail')).join(','),
-              turnProcessValues: [].slice.call(root.querySelectorAll('[' + TURN_PROCESS_ATTR + ']')).map((el) => el.getAttribute(TURN_PROCESS_ATTR)).join(','),
-            })
             decorateDirtyTurns(root, dirtyTurnEnds(live.sessions(), sessionId), {
               t: live.t,
               fork: live.fork,
@@ -1038,14 +1013,6 @@ function removeHost(row) {
             hideEmptyForkedTurns(root, forkedTurnNumbers(live.sessions(), sessionId))
           } catch (error) {
             console.warn('[dsh-fork-anywhere] empty-turn clean-up skipped:', error)
-          }
-        }
-        const hasActionRow = true
-        if (false) {
-          try {
-          } catch (error) {
-            if (live !== null && live !== undefined && live.diagnose !== undefined) live.diagnose.errors += 1
-            console.warn('[dsh-fork-anywhere] header action failed:', error)
           }
         }
         stats.passes += 1
@@ -1785,20 +1752,19 @@ function removeHost(row) {
      * 在列表里就能改名。失败只保留宿主默认形态，不影响已建好的会话。
      */
     const renameLog = []
-    function getRenameLog() {
-      return renameLog.slice()
-    }
 
     function applyNumberFirstTitle(sessions, childId, sourceId, knownTitle) {
-      // 每一步留痕：写进 localStorage，重启后能从磁盘读到卡在哪。
+      // 只在调试时记录近 24 步，普通改名不保留标题和子会话标识。
       const trace = (step, detail) => {
+        if (!DEBUG) return
         renameLog.push(step)
+        if (renameLog.length > 24) renameLog.shift()
         publishStatus({
           renameAt: Date.now(),
           renameStep: step,
           renameDetail: detail === undefined ? null : String(detail),
           renameChild: typeof childId === 'string' ? childId : null,
-          renameLog: (getRenameLog().concat([step]).slice(-24)),
+          renameLog,
         })
         console.warn('[dsh-fork-anywhere] 改名 [' + step + ']', detail === undefined ? '' : detail)
       }
@@ -1835,7 +1801,7 @@ function removeHost(row) {
       }
 
       const sourceTitle = typeof knownTitle === 'string' && knownTitle !== '' ? knownTitle : readTitle(sourceId)
-      trace('source', JSON.stringify(sourceTitle))
+      if (DEBUG) trace('source', JSON.stringify(sourceTitle))
       if (sourceTitle !== undefined && sourceTitle !== null && sourceTitle.charAt(0) === '\uFF08') {
         trace('already-prefixed', sourceTitle)
         return
@@ -1846,14 +1812,14 @@ function removeHost(row) {
       let renamed
       if (fromList) {
         renamed = numberFirstTitle(sourceTitle)
-        trace('derived', 'list:' + JSON.stringify(sourceTitle))
+        if (DEBUG) trace('derived', 'list:' + JSON.stringify(sourceTitle))
       } else {
         const derived = derivedForkTitle(sourceTitle, takenTitles(sessions))
-        trace('derived', JSON.stringify(derived))
+        if (DEBUG) trace('derived', JSON.stringify(derived))
         if (derived === null) return
         renamed = numberFirstTitle(derived)
       }
-      trace('target', JSON.stringify(renamed))
+      if (DEBUG) trace('target', JSON.stringify(renamed))
       if (renamed === null) return
 
       // 不预判“子会话是否已登记”：`sessions.using` 自己会 materialize 作用域，
@@ -1870,7 +1836,7 @@ function removeHost(row) {
           // sweep 的 16/16 成功已经证明这条路径可用；这里把返回值也写进日志，
           // 便于区分「调用成功但列表慢一拍」与「宿主拒绝」。
           return Promise.resolve(manager.rename(childId, renamed)).then((outcome) => {
-            trace('manager-result', JSON.stringify(outcome === null || outcome === undefined ? null : (outcome.ok === undefined ? outcome : { ok: outcome.ok, error: outcome.error })))
+            if (DEBUG) trace('manager-result', JSON.stringify(outcome === null || outcome === undefined ? null : (outcome.ok === undefined ? outcome : { ok: outcome.ok, error: outcome.error })))
             return outcome
           }, (error) => {
             trace('manager-threw', String(error && error.message))
@@ -1907,7 +1873,7 @@ function removeHost(row) {
             const ok = outcome === null || outcome === undefined ? undefined : outcome.ok
             const status = outcome === null || outcome === undefined ? undefined : outcome.status
             if (ok === false || (typeof status === 'string' && status !== 'ok' && status !== 'success')) {
-              trace('path-rejected', '#' + index + ' ' + JSON.stringify(outcome && outcome.error))
+              if (DEBUG) trace('path-rejected', '#' + index + ' ' + JSON.stringify(outcome && outcome.error))
               tryRename(index + 1)
               return
             }
@@ -2007,7 +1973,6 @@ function removeHost(row) {
      * @returns the node definition handed to `uiConversation.events.register`.
      */
     function compactionRowDefinition(tally) {
-      const count = tally === undefined || tally === null ? {} : tally
       return {
         kind: COMPACTION_ROW_KIND,
         target: 'chat',
@@ -2024,7 +1989,7 @@ function removeHost(row) {
           return state
         },
         buildViewNode: (context) => {
-          count.built = (count.built === undefined ? 0 : count.built) + 1
+          if (tally) tally.built = (tally.built ?? 0) + 1
           const state = context.state === undefined || context.state === null ? {} : context.state
           const end = state.end === undefined ? lastMatchOf(context, 'compaction/end') : state.end
           if (end === undefined) return null
@@ -2044,7 +2009,7 @@ function removeHost(row) {
             (context.matches.length > 0 && context.matches[0] !== undefined && context.matches[0].location !== undefined
               ? context.matches[0].location
               : { kind: 'unresolved' })
-          count.nodes = (count.nodes === undefined ? 0 : count.nodes) + 1
+          if (tally) tally.nodes = (tally.nodes ?? 0) + 1
           return {
             key: context.key,
             kind: COMPACTION_ROW_KIND,
@@ -2324,22 +2289,23 @@ function removeHost(row) {
       const live = react.useRef(null)
       const [, bump] = react.useState(0)
       if (live.current === null) live.current = { snapshot: undefined, t, fork }
-      const diagnose = live.current.diagnose === undefined
-        ? { seen: 0, cut: 0, done: 0, errors: 0, lastKey: null, rows: 0, kinds: new Map(), compactionish: 0, cardMax: 0, stripMax: 0 }
-        : live.current.diagnose
-      // Peak values, not instantaneous ones: the transcript unmounts rows that
-      // scroll out of view, so a live count reads zero right after it worked.
-      if (typeof document !== 'undefined') {
-        diagnose.cardMax = Math.max(diagnose.cardMax, document.querySelectorAll('[data-compaction-icon]').length)
-        diagnose.stripMax = Math.max(diagnose.stripMax, document.querySelectorAll('[data-dsfa-compact="1"]').length)
-      }
-      live.current.diagnose = diagnose
       live.current.snapshot = snapshot
       live.current.t = t
       live.current.fork = fork
       live.current.fallbackCut = fallbackCut
       live.current.sessions = sessionsOf
       live.current.usageFor = typeof infoFor === 'function' ? () => infoFor().usage : null
+      react.useEffect(() => {
+        const reconciler = createReconciler({ sessionId, live: live.current, doc: document })
+        reconciler.start()
+        return () => reconciler.stop()
+      }, [sessionId])
+
+      // Keep all hooks and the functional reconciler above this gate. Only the
+      // diagnostic overlay needs a second render when a pass has finished.
+      if (!DEBUG) return null
+      const diagnose = live.current.diagnose ?? { seen: 0, done: 0, errors: 0, rows: 0 }
+      live.current.diagnose = diagnose
       live.current.notify = () => bump((value) => value + 1)
       // One record, rewritten each render: version, which cut rule is loaded, and
       // what the DOM actually holds. A missing row is then readable from disk.
@@ -2352,14 +2318,17 @@ function removeHost(row) {
             return -1
           }
         }
+        let nodeRows = -1
         let painted = -1
         try {
-          painted = [].slice.call(document.querySelectorAll('[data-dsfa-node-row]')).filter((element) => element.getClientRects().length > 0).length
+          const elements = document.querySelectorAll('[data-dsfa-node-row]')
+          nodeRows = elements.length
+          painted = Array.from(elements).filter(isRendered).length
         } catch {
           painted = -1
         }
         domCounts = {
-          nodeRows: countOf('[data-dsfa-node-row]'),
+          nodeRows,
           nodeRowsPainted: painted,
           compactionIcons: countOf('[data-compaction-icon]'),
           processHeaders: countOf('[data-turn-process]'),
@@ -2394,11 +2363,6 @@ function removeHost(row) {
       } catch {
         /* a diagnostic must never break the seat */
       }
-      react.useEffect(() => {
-        const reconciler = createReconciler({ sessionId, live: live.current, doc: document })
-        reconciler.start()
-        return () => reconciler.stop()
-      }, [sessionId])
       if (diagnose.seen > 0 && diagnose.done === 0 && diagnose.vendorRow !== true) {
         return react.createElement('div', {
           style: { fontSize: '11px', lineHeight: '15px', opacity: 0.7, paddingLeft: '6px', fontFamily: 'ui-monospace, monospace' },
@@ -2517,7 +2481,7 @@ function removeHost(row) {
           const stop = watchSessions.list.subscribe(() => {
             try {
               const nowTs = Date.now()
-              if (nowTs - lastSubBeat > 30000) {
+              if (DEBUG && nowTs - lastSubBeat > 30000) {
                 lastSubBeat = nowTs
                 publishStatus({ renameAt: nowTs, renameStep: 'sub-fired', renameDetail: 'subscribe 回调已触发' })
               }
@@ -2540,7 +2504,6 @@ function removeHost(row) {
               let numbered = 0
               const samples = []
               const previews = []
-              const previewResult = {}
               for (const id of ids) {
                 const entry = snapshot.byId === null || snapshot.byId === undefined ? undefined : snapshot.byId[id]
                 const title = entry === null || entry === undefined ? undefined : entry.title
@@ -2617,36 +2580,38 @@ function removeHost(row) {
             publishStatus({ renameAt: Date.now(), renameStep: 'sweep-skip', renameDetail: 'swept=' + String(swept) })
           }
 
-          scan()
-          // 只读探测：三条改名路径在本环境里到底哪条存在。不调用任何改名，
-          // 只记录类型，用来判断 applyNumberFirstTitle 是否有可能成功。
-          try {
-            const probeSessions = watchSessions
-            const probe = {
-              manager: probeSessions === null || probeSessions === undefined ? '-' : typeof probeSessions.manager,
-              managerRename: probeSessions === null || probeSessions === undefined || probeSessions.manager === null || probeSessions.manager === undefined ? '-' : typeof probeSessions.manager.rename,
-              binding: typeof probeSessions.binding,
-              using: typeof probeSessions.using,
-              rename: typeof probeSessions.rename,
-              listSubscribe: typeof watchSessions.list.subscribe,
+          if (DEBUG) {
+            scan()
+            // 探测改名路径只为诊断，实际改名不依赖这次探测。
+            try {
+              const probe = {
+                manager: typeof watchSessions.manager,
+                managerRename: watchSessions.manager == null ? '-' : typeof watchSessions.manager.rename,
+                binding: typeof watchSessions.binding,
+                using: typeof watchSessions.using,
+                rename: typeof watchSessions.rename,
+                listSubscribe: typeof watchSessions.list.subscribe,
+              }
+              publishStatus({ renameProbe: probe, renameStep: 'probe', renameDetail: JSON.stringify(probe) })
+            } catch (error) {
+              publishStatus({ renameStep: 'probe-error', renameDetail: String(error && error.message) })
             }
-            publishStatus({ renameProbe: probe, renameStep: 'probe', renameDetail: JSON.stringify(probe) })
-          } catch (error) {
-            publishStatus({ renameStep: 'probe-error', renameDetail: String(error && error.message) })
+            publishStatus({ watcher: 'on' })
           }
-          publishStatus({ watcher: 'on' })
           // subscribe 不一定在列表变化时回调（接口语义未核实），所以再加一个低频
           // 轮询：每 1.5 秒 diff 一次「新出现的带编号标题」。成本是每秒读一次快照，
           // 不碰 DOM、不触发渲染。
           let pollSeq = 0
           function poll() {
             try {
-              pollSeq += 1
               const snapshot = watchSessions.list.getSnapshot()
               const ids = Array.isArray(snapshot.ids) ? snapshot.ids : []
-              const fresh = ids.filter((id) => seen.has(id) !== true)
-              if (fresh.length > 0) {
-                publishStatus({ renameAt: Date.now(), renameStep: 'poll-diff', renameDetail: 'n=' + pollSeq + ' new=' + fresh.length + ' ' + fresh.slice(0, 3).join(','), renameChild: fresh[0] })
+              if (DEBUG) {
+                pollSeq += 1
+                const fresh = ids.filter((id) => seen.has(id) !== true)
+                if (fresh.length > 0) {
+                  publishStatus({ renameAt: Date.now(), renameStep: 'poll-diff', renameDetail: 'n=' + pollSeq + ' new=' + fresh.length + ' ' + fresh.slice(0, 3).join(','), renameChild: fresh[0] })
+                }
               }
               for (const id of ids) {
                 if (seen.has(id)) continue
@@ -2664,13 +2629,13 @@ function removeHost(row) {
           }
           let lastBeat = 0
           const beat = () => {
+            if (!DEBUG) return
             const now = Date.now()
             if (now - lastBeat < 30000) return
             lastBeat = now
             try {
               const snapshot = watchSessions.list.getSnapshot()
               const ids = Array.isArray(snapshot.ids) ? snapshot.ids : []
-              const tail = snapshot.byId === null || snapshot.byId === undefined ? undefined : snapshot.byId[ids[0]]
               let numbered = 0
               for (const id of ids) {
                 const entry = snapshot.byId === null || snapshot.byId === undefined ? undefined : snapshot.byId[id]
@@ -2751,7 +2716,7 @@ function removeHost(row) {
       })
       // Feature 1 is a transcript node: the platform places it after the event it
       // belongs to, so no DOM scanning, no observer work, no re-decoration.
-      const rowTally = { built: 0, nodes: 0 }
+      const rowTally = DEBUG ? { built: 0, nodes: 0 } : undefined
       const conversation = typeof ctx.get === 'function' ? ctx.get('uiConversation') : undefined
       if (conversation !== null && conversation !== undefined && conversation.events !== undefined && typeof conversation.events.register === 'function') {
         try {

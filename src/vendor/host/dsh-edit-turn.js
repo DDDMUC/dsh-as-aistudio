@@ -1,6 +1,6 @@
 // dsh-edit-turn host half (dsh-edit-turn.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-edit-turn/lib/index.js  (v0.6.10, sha256 a131ac41cc5f71e6)
+// Source: ../dsh-edit-turn/lib/index.js  (v0.6.11, sha256 7c6359793791cd48)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the
@@ -117,7 +117,7 @@ export const PLUGIN_ID = 'dsh-edit-turn'
 export const name = PLUGIN_ID
 
 /** Keep in sync with package.json and lib/client.js. */
-export const PLUGIN_VERSION = '0.6.2'
+export const PLUGIN_VERSION = '0.6.11'
 
 // A ring of the last few requests, answering "did the browser half even ask, and
 // what did it get?" without needing its console. Read-only diagnostics: the
@@ -1549,34 +1549,28 @@ function surfaceOf(ctx, sessionId, events) {
   return nodes ?? foldSurface(events).nodes
 }
 
-// The append is committed in memory the moment `session.append` returns; the
-// persistence writer buffers asynchronously. Await the official durability
-// checkpoint so a reload or a DSH restart still sees the rollback.
+// The append is committed in memory. Only the session checkpoint can attest
+// to this session: a service-wide flush may have no matching write handle.
 async function flushSession(ctx, session) {
-  const errors = []
-  const sessions = ctx.get('sessions')
-  if (sessions && typeof sessions.flush === 'function') {
-    try {
-      await Promise.race([sessions.flush(session), new Promise((resolve) => setTimeout(resolve, FLUSH_DEADLINE_MS))])
-      return { flushed: true }
-    } catch (error) {
-      errors.push(String((error && error.message) || error))
-    }
-  } else {
-    errors.push('sessions.flush unavailable')
+  const failed = (flushStatus, flushError) => ({ flushed: false, flushStatus, flushError })
+  const timeout = Symbol('timeout')
+  let timer
+  try {
+    const sessions = ctx.get('sessions')
+    if (typeof sessions?.flush !== 'function') return failed('unavailable', 'sessions.flush unavailable')
+    const result = await Promise.race([
+      sessions.flush(session),
+      new Promise((resolve) => { timer = setTimeout(resolve, FLUSH_DEADLINE_MS, timeout) }),
+    ])
+    if (result === timeout) return failed('timeout', 'sessions.flush timed out')
+    if (result === false) return failed('rejected', 'sessions.flush returned false')
+    if (result !== true) return failed('unconfirmed', 'sessions.flush did not confirm persistence')
+    return { flushed: true, flushStatus: 'ok' }
+  } catch (error) {
+    return failed('error', `sessions.flush failed: ${String(error?.message ?? error)}`)
+  } finally {
+    clearTimeout(timer)
   }
-  const persistence = ctx.get('sessionPersistence')
-  if (persistence && typeof persistence.flush === 'function') {
-    try {
-      await Promise.race([persistence.flush(), new Promise((resolve) => setTimeout(resolve, FLUSH_DEADLINE_MS))])
-      return { flushed: true }
-    } catch (error) {
-      errors.push(String((error && error.message) || error))
-    }
-  } else {
-    errors.push('sessionPersistence.flush unavailable')
-  }
-  return { flushed: false, flushError: errors.join(' | ') }
 }
 
 // --- attachment admission ----------------------------------------------------

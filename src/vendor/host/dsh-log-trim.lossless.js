@@ -1,6 +1,6 @@
 // dsh-log-trim host half (dsh-log-trim.lossless.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-log-trim/lib/lossless.js  (v0.8.7, sha256 2f1ec587fa85895a)
+// Source: ../dsh-log-trim/lib/lossless.js  (v0.8.8, sha256 cc974952c7894eff)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the
@@ -174,6 +174,7 @@ export async function planLossless(logFile, config) {
   }
   return {
     should: true,
+    sourceVersion: original.sourceVersion,
     reason: `删掉 ${raised} 条已遮蔽事件（${(ratio * 100).toFixed(1)}%），模型可见 ${before.length} 条逐条不变`,
     report,
     cut,
@@ -194,9 +195,11 @@ export async function planLossless(logFile, config) {
  * @returns {Promise<object>} the summary of what was written.
  */
 export async function applyLossless(logFile, config, plan, options = {}) {
-  const original = await readLogAsync(logFile)
+  if (config.dryRun || !plan.should || !plan.sourceVersion) throw new Error('没有可执行的无损裁剪计划')
+  const original = await readLogAsync(logFile, plan.sourceVersion)
   assertGoalEventsKept(original.events, plan.cut.events)
   const renamed = renumber(plan.cut.events)
+  if (!sameView(modelView(original.events), modelView(renamed.events))) throw new Error('无损裁剪会改变模型视图，未写入')
   const seqs = new Set(renamed.events.map((event) => event.seq))
   for (let index = 0; index < renamed.events.length; index += 1) {
     if (!seqs.has(index)) throw new Error(`内部错误：seq ${index} 缺失`)
@@ -212,7 +215,7 @@ export async function applyLossless(logFile, config, plan, options = {}) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const backup = `${logFile}.precompact-${stamp}`
   const staging = `${logFile}.staging-${stamp}`
-  await fs.promises.writeFile(staging, await encodeLogAsync(original.header, renamed.events))
+  await fs.promises.writeFile(staging, await encodeLogAsync(original.header, renamed.events), { flag: 'wx' })
   const afterBytes = fs.statSync(staging).size
 
   if (options.verify !== false) {
@@ -233,6 +236,7 @@ export async function applyLossless(logFile, config, plan, options = {}) {
   }
 
   const summary = await commitTrim({
+    sourceVersion: original.sourceVersion,
     staging,
     backup,
     summary: {
@@ -257,14 +261,18 @@ export async function applyLossless(logFile, config, plan, options = {}) {
  * @param {object} config - the resolved config.
  * @returns {object} the same summary shape a window trim returns.
  */
-export async function applyRebuild(logFile, config) {
-  const original = await readLogAsync(logFile)
+export async function applyRebuild(logFile, config, sourceVersion) {
+  if (config.dryRun) throw new Error('dryRun：不改写会话日志')
+  const original = await readLogAsync(logFile, sourceVersion)
   const rebuilt = rebuildSurface(original.events)
   assertGoalEventsKept(original.events, rebuilt)
+  const before = modelView(original.events)
+  const after = modelView(rebuilt)
+  if (config.requireModelUnchanged !== false && !sameView(before, after)) throw new Error('重建会改变模型视图，未写入')
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const backup = `${logFile}.precompact-${stamp}`
   const staging = `${logFile}.staging-${stamp}`
-  await fs.promises.writeFile(staging, await encodeLogAsync(seededHeaderFor(original.header, rebuilt), rebuilt))
+  await fs.promises.writeFile(staging, await encodeLogAsync(seededHeaderFor(original.header, rebuilt), rebuilt), { flag: 'wx' })
   const { verifyLog } = await import('./dsh-log-trim.verify-session-log.mjs')
   const verified = await verifyLog(staging)
   if (!verified.ok) {
@@ -274,6 +282,7 @@ export async function applyRebuild(logFile, config) {
   }
   const beforeBytes = fs.statSync(staging).size
   await commitTrim({
+    sourceVersion: original.sourceVersion,
     staging,
     backup,
     summary: {
@@ -289,7 +298,7 @@ export async function applyRebuild(logFile, config) {
     before: { events: original.events.length, bytes: original.compressedBytes, windows: 0 },
     after: { events: rebuilt.length, bytes: beforeBytes },
     dropped: original.events.length - rebuilt.length,
-    model: { before: modelView(original.events).length, after: modelView(rebuilt).length },
+    model: { before: before.length, after: after.length },
     backup: backup.slice(backup.lastIndexOf('.precompact-') + 1),
   }
 }
@@ -309,7 +318,7 @@ export async function applyStreamOnly(logFile, keepTurns, options = {}) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const backup = `${logFile}.precompact-${stamp}`
   const staging = `${logFile}.staging-${stamp}`
-  await fs.promises.writeFile(staging, await encodeLogAsync(seededHeaderFor(original.header, stripped.events), stripped.events))
+  await fs.promises.writeFile(staging, await encodeLogAsync(seededHeaderFor(original.header, stripped.events), stripped.events), { flag: 'wx' })
   const { verifyLog } = await import('./dsh-log-trim.verify-session-log.mjs')
   const verified = await verifyLog(staging)
   if (!verified.ok) {
@@ -317,7 +326,7 @@ export async function applyStreamOnly(logFile, keepTurns, options = {}) {
     throw new Error('清理流式回放后没通过宿主校验，未写入')
   }
   const beforeBytes = fs.statSync(staging).size
-  await commitTrim({ staging, backup }, logFile)
+  await commitTrim({ staging, backup, sourceVersion: original.sourceVersion }, logFile)
   recordFor(logFile, 'stream', original.events, stripped.events, {
     bytesBefore: original.compressedBytes,
     bytesAfter: beforeBytes,

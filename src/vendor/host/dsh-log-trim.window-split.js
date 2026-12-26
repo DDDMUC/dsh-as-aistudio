@@ -1,6 +1,6 @@
 // dsh-log-trim host half (dsh-log-trim.window-split.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-log-trim/lib/window-split.js  (v0.8.7, sha256 bc29aad2ede952ca)
+// Source: ../dsh-log-trim/lib/window-split.js  (v0.8.8, sha256 b880465fa1e63e2c)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the
@@ -27,8 +27,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import {
+  assertNoGoalEventsDropped,
   checkpointTailStart,
+  checkLogVersion,
   commitTrim,
+  derivedHistory,
   encodeLogAsync,
   readLogAsync,
   snapToTurnStart,
@@ -226,7 +229,7 @@ export function splitPoint(events, keep = KEEP_WINDOWS_EVEN) {
  * @returns {Promise<object>} 裁剪摘要，附带写出的历史切片。
  */
 export async function applyWindowSplit(logFile, options = {}) {
-  const original = await readLogAsync(logFile)
+  const original = await readLogAsync(logFile, options.sourceVersion)
   const windows = windowsOf(original.events)
   // 判定与切分都用「界面窗口」的口径：带检查点的那些窗。
   const realWindows = windows.filter((window) => window.checkpointSeq !== null).length
@@ -249,24 +252,28 @@ export async function applyWindowSplit(logFile, options = {}) {
   let staged = null
   let builtReshape = null
   try {
-    staged = await stageTrim(logFile, keep, options)
+    staged = await stageTrim(logFile, keep, { ...options, sourceVersion: original.sourceVersion, requireWindowCut: true })
     await verifyStaging(staged.staging)
   } catch (error) {
-    const text = error instanceof Error ? error.message : String(error)
     if (staged !== null) {
       fs.rmSync(staged.staging, { force: true })
-      staged = null
+      throw error
     }
-    // 锁着 / 读不出来这类，不是「结构切不动」，直接抛。
-    if (text.includes('session.lock') || text.includes('正被宿主持有') || text.includes('校验器跑不起来')) throw error
+    // Only a missing cut is eligible for opt-in reconstruction. Never retry a
+    // failed validator, lock, model-view check or I/O error with synthetic rows.
+    if (options.rebuildFallback !== true || error?.code !== 'NO_WINDOW_CUT') throw error
 
     // 旧路径切不动这份日志：换「结构重建」—— 见 window-reshape.js。
     builtReshape = buildReshapeTrim(original.events, keep)
     if (builtReshape === null) throw error
+    assertNoGoalEventsDropped(original.events, builtReshape.events)
+    const before = derivedHistory(original.events)
+    const after = derivedHistory(builtReshape.events)
+    if (before.length !== after.length || before.some((entry, i) => entry !== after[i])) throw new Error('重建会改变模型视图，未写入')
     const stamp = new Date().toISOString().replace(/[:.]/g, '-')
     const staging = `${logFile}.staging-${stamp}`
     const backup = `${logFile}.precompact-${stamp}`
-    await fs.promises.writeFile(staging, await encodeLogAsync(original.header, builtReshape.events))
+    await fs.promises.writeFile(staging, await encodeLogAsync(original.header, builtReshape.events), { flag: 'wx' })
     try {
       await verifyStaging(staging)
     } catch (verifyError) {
@@ -275,6 +282,7 @@ export async function applyWindowSplit(logFile, options = {}) {
     }
     const afterBytes = fs.statSync(staging).size
     staged = {
+      sourceVersion: original.sourceVersion,
       staging,
       backup,
       summary: {
@@ -293,6 +301,12 @@ export async function applyWindowSplit(logFile, options = {}) {
     }
   }
 
+  try {
+    checkLogVersion(logFile, staged.sourceVersion)
+  } catch (error) {
+    fs.rmSync(staged.staging, { force: true })
+    throw error
+  }
   // 被切掉的窗口是 1..(N - keep)，每 2 窗一片。窗口 1 从日志第一条事件起算，
   // 所以第一片天然含会话开头的设置事件。
   const existing = listHistorySlices(logFile)

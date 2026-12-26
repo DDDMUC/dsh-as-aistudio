@@ -1,6 +1,6 @@
 // dsh-log-trim host half (dsh-log-trim.watcher.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-log-trim/lib/watcher.js  (v0.8.7, sha256 59c9511e631ad9aa)
+// Source: ../dsh-log-trim/lib/watcher.js  (v0.8.8, sha256 065dda0e6b4ac331)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the
@@ -115,6 +115,16 @@ export function newCompactions(events, seen) {
   return { fresh, hasCompaction }
 }
 
+// Recursive watches also report .archive/session.v4.jsonl.zstd. Only a live
+// session directly inside a workspace is eligible, including on deferred retry.
+export function isWatchedLog(root, logFile) {
+  if (!root || !logFile) return false
+  const relative = path.relative(root, logFile)
+  const parts = relative.split(path.sep)
+  return !path.isAbsolute(relative) && parts.length === 3 && parts[0] !== '..' && parts[0] !== '.archive' &&
+    /^session-[A-Za-z0-9][A-Za-z0-9._-]*$/.test(parts[1]) && parts[2] === 'session.v4.jsonl.zstd'
+}
+
 /**
  * 盯着会话目录，日志一变就把路径交给回调（自带防抖与自我写入过滤）。
  *
@@ -149,10 +159,8 @@ export function watchSessions(sessionsRoot, onTouch, options = {}) {
   try {
     watcher = fs.watch(sessionsRoot, { recursive: true }, (eventName, filename) => {
       if (filename === null || filename === undefined) return
-      const name = String(filename)
-      // 只认正式日志；备份、历史切片、暂存都不是裁剪目标。
-      if (path.basename(name) !== 'session.v4.jsonl.zstd') return
-      touch(path.join(sessionsRoot, name))
+      const file = path.resolve(sessionsRoot, String(filename))
+      if (isWatchedLog(sessionsRoot, file)) touch(file)
     })
   } catch (error) {
     if (typeof logger.warn === 'function') logger.warn(`[dsh-log-trim] 无法监听会话目录：${error instanceof Error ? error.message : String(error)}`)

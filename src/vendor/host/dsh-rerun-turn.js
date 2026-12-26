@@ -1,6 +1,6 @@
 // dsh-rerun-turn host half (dsh-rerun-turn.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-rerun-turn/lib/index.js  (v0.3.4, sha256 31dd569a52a61e6a)
+// Source: ../dsh-rerun-turn/lib/index.js  (v0.3.5, sha256 58c429fd8eb323e6)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the
@@ -90,7 +90,7 @@ export const PLUGIN_ID = 'dsh-rerun-turn'
 export const name = PLUGIN_ID
 
 /** Keep in sync with package.json and lib/client.js. */
-export const PLUGIN_VERSION = '0.3.0'
+export const PLUGIN_VERSION = '0.3.5'
 
 const ROUTE_PREFIX = '/dsh-rerun-turn'
 // A session id is an OPAQUE string to DSH: the host's own schema is
@@ -1919,34 +1919,28 @@ function surfaceOf(ctx, sessionId, events) {
   return nodes ?? foldSurface(events).nodes
 }
 
-// The append is committed in memory the moment `session.append` returns; the
-// persistence writer buffers asynchronously. Await the official durability
-// checkpoint so a reload or a DSH restart still sees the write.
+// The append is committed in memory. Only the session checkpoint can attest
+// to this session: a service-wide flush may have no matching write handle.
 async function flushSession(ctx, session) {
-  const errors = []
-  const sessions = ctx.get('sessions')
-  if (sessions && typeof sessions.flush === 'function') {
-    try {
-      await Promise.race([sessions.flush(session), new Promise((resolve) => setTimeout(resolve, FLUSH_DEADLINE_MS))])
-      return { flushed: true }
-    } catch (error) {
-      errors.push(String((error && error.message) || error))
-    }
-  } else {
-    errors.push('sessions.flush unavailable')
+  const failed = (flushStatus, flushError) => ({ flushed: false, flushStatus, flushError })
+  const timeout = Symbol('timeout')
+  let timer
+  try {
+    const sessions = ctx.get('sessions')
+    if (typeof sessions?.flush !== 'function') return failed('unavailable', 'sessions.flush unavailable')
+    const result = await Promise.race([
+      sessions.flush(session),
+      new Promise((resolve) => { timer = setTimeout(resolve, FLUSH_DEADLINE_MS, timeout) }),
+    ])
+    if (result === timeout) return failed('timeout', 'sessions.flush timed out')
+    if (result === false) return failed('rejected', 'sessions.flush returned false')
+    if (result !== true) return failed('unconfirmed', 'sessions.flush did not confirm persistence')
+    return { flushed: true, flushStatus: 'ok' }
+  } catch (error) {
+    return failed('error', `sessions.flush failed: ${String(error?.message ?? error)}`)
+  } finally {
+    clearTimeout(timer)
   }
-  const persistence = ctx.get('sessionPersistence')
-  if (persistence && typeof persistence.flush === 'function') {
-    try {
-      await Promise.race([persistence.flush(), new Promise((resolve) => setTimeout(resolve, FLUSH_DEADLINE_MS))])
-      return { flushed: true }
-    } catch (error) {
-      errors.push(String((error && error.message) || error))
-    }
-  } else {
-    errors.push('sessionPersistence.flush unavailable')
-  }
-  return { flushed: false, flushError: errors.join(' | ') }
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -2553,8 +2547,8 @@ async function applyRerun(ctx, sessionId, body, config) {
   }
   const flush = await flushSession(ctx, session)
   setProgress(sessionId, { phase: 'generating', rerunId })
-  // The regeneration and the replay run in the background; /apply returns as
-  // soon as the shadow is durable so the client can retire the old rows.
+  // Generation and replay continue after the in-memory shadow. Its durability
+  // is reported separately; a missing checkpoint does not undo the append.
   runRerunTask(ctx, sessionId, resolution, plan, rerunId, promptRequestId, afterSeq, config)
   return {
     started: true,

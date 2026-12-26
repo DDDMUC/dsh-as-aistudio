@@ -1,6 +1,6 @@
 // dsh-log-trim host half (dsh-log-trim.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-log-trim/lib/index.js  (v0.8.7, sha256 d519c1b2e822b731)
+// Source: ../dsh-log-trim/lib/index.js  (v0.8.8, sha256 e27c85470e883344)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the
@@ -33,21 +33,21 @@
  */
 
 import { spawn as spawnChild } from 'node:child_process'
-import { discoverRoots, isCurrentLog, listLegacy } from './dsh-log-trim.roots.js'
+import { discoverRoots, listCurrentLogs, listLegacy } from './dsh-log-trim.roots.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { appendArchive, archiveInfo, archivePathOf, readArchive } from './dsh-log-trim.archive.js'
-import { applyTrim, commitTrim, dropShadowedPrefix, encodeLogAsync, foldSurface, isSessionLocked, keepLastWindows, readLogAsync, renumber, windowsOf } from './dsh-log-trim.vendor.compact-session.mjs'
+import { checkLogVersion, commitTrim, dropShadowedPrefix, encodeLogAsync, foldSurface, isSessionLocked, keepLastWindows, logVersion, readLogAsync, renumber, windowsOf } from './dsh-log-trim.vendor.compact-session.mjs'
 import { applyWindowSplit, keepWindowsFor, SPLIT_MIN } from './dsh-log-trim.window-split.js'
-import { newCompactions, readLastFrame, watchSessions } from './dsh-log-trim.watcher.js'
+import { isWatchedLog, newCompactions, readLastFrame, watchSessions } from './dsh-log-trim.watcher.js'
 import { applyLossless, applyStreamOnly, planLossless, applyRebuild } from './dsh-log-trim.lossless.js'
 import { orphanGoalRounds, stripOrphanGoalSources } from './dsh-log-trim.goal-repair.js'
-import { readLedger, recordFor } from './dsh-log-trim.ledger.js'
+import { LEDGER_VERSION, readLedger, recordFor } from './dsh-log-trim.ledger.js'
 
 export const name = 'dsh-log-trim'
 export const PLUGIN_ID = name
-export const PLUGIN_VERSION = '0.8.7'
+export const PLUGIN_VERSION = '0.8.8'
 export const ROUTE_PREFIX = '/api/dsh-log-trim'
 
 /**
@@ -183,7 +183,7 @@ async function noteWindowTrim(logFile, result, record, beforeEvents = [], afterE
  * @param {boolean} cancelled - 启动扫描是否已被取消。
  * @param {() => boolean} isCancelled - 重新读取取消状态。
  */
-function watchUnlocked(locked, config, ctx, cancelled, isCancelled) {
+function watchUnlocked(locked, getConfig, ctx, cancelled, isCancelled) {
   let remaining = [...locked]
   let attempts = 0
   const timer = setInterval(() => {
@@ -200,7 +200,8 @@ function watchUnlocked(locked, config, ctx, cancelled, isCancelled) {
           continue
         }
         try {
-          await trimOne(item.logFile, config)
+          const config = getConfig()
+          if (config.trimOnBoot) await trimIdleSession(item.logFile, config)
         } catch (error) {
           if (typeof ctx.logger?.warn === 'function') {
             ctx.logger.warn(`[dsh-log-trim] 解锁后裁剪失败（${item.sessionId}）：${error instanceof Error ? error.message : String(error)}`)
@@ -214,16 +215,36 @@ function watchUnlocked(locked, config, ctx, cancelled, isCancelled) {
   if (typeof timer.unref === 'function') timer.unref()
 }
 
-export async function trimOne(logFile, config) {
+// Boot, disposal and both deferred queues must make the same decision. A rejected
+// plan is a skip, never permission to rebuild or to run a different cleanup.
+export async function trimIdleSession(logFile, config) {
+  if (!config.enabled) return { reason: '已停用' }
+  if (isSessionLocked(logFile)) return { reason: '正被宿主打开（session.lock）', locked: true }
+  const sourceVersion = logVersion(logFile)
+  const lossless = config.mode === 'lossless' ? await planLossless(logFile, config) : null
+  const report = lossless?.report ?? await estimate(logFile, config.keepWindows)
+  const plan = lossless ?? planTrim(report, config)
+  const decision = { reason: plan.reason, report }
+  if (!plan.should) return decision
+  if (config.dryRun) return { ...decision, dryRun: true }
+  return { ...decision, result: await trimOne(logFile, config, lossless, sourceVersion) }
+}
+
+export async function trimOne(logFile, config, lossless = null, sourceVersion = lossless?.sourceVersion ?? logVersion(logFile)) {
+  if (config.dryRun) throw new Error('dryRun：不改写会话日志')
   if (isSessionLocked(logFile)) {
     throw new Error('这个会话正被宿主打开着（session.lock）。先切到别的对话或重启 DSH，再压缩它')
   }
+  checkLogVersion(logFile, sourceVersion)
   const before = fs.statSync(logFile).size
   // 完美备份：动手之前先把「档案里还没有的事件」追加进档案（追加一个 zstd 帧）。
   let archive = null
   if (config.perfectBackup === true) {
     try {
-      archive = appendArchive(logFile, (await readLogAsync(logFile)).events)
+      const live = await readLogAsync(logFile, sourceVersion)
+      if (!live.header || live.header.id !== path.basename(path.dirname(logFile))) throw new Error('缺少匹配的会话头')
+      checkLogVersion(logFile, sourceVersion)
+      archive = appendArchive(logFile, live.events)
     } catch (error) {
       // 档案写不进去就不裁剪：宁可这轮不动，也不能出现「内容已经没了、档案也没留住」。
       throw new Error(`完美备份失败，未改动日志：${error instanceof Error ? error.message : String(error)}`)
@@ -231,14 +252,16 @@ export async function trimOne(logFile, config) {
   }
   let result
   if (config.mode === 'rebuild') {
-    result = await applyRebuild(logFile, config)
+    result = await applyRebuild(logFile, config, sourceVersion)
   } else if (config.mode === 'window') {
     const beforeEvents = config.recordLedger === false ? [] : await safeEvents(logFile)
-    result = await applyWindowSplit(logFile, { streamKeepTurns: 0 })
+    // Stream cleanup is an independent pass, never an implicit side effect of splitting.
+    result = await applyWindowSplit(logFile, { sourceVersion, rebuildFallback: config.rebuildFallback })
     await noteWindowTrim(logFile, result, config.recordLedger, beforeEvents, config.recordLedger === false ? [] : await safeEvents(logFile))
   } else {
-    const plan = await planLossless(logFile, config)
+    const plan = lossless ?? await planLossless(logFile, config)
     if (!plan.should) throw new Error(plan.reason)
+    checkLogVersion(logFile, sourceVersion)
     result = await applyLossless(logFile, config, plan)
   }
   const pruned = pruneBackups(logFile, config.backupKeep)
@@ -246,7 +269,7 @@ export async function trimOne(logFile, config) {
     sessionId: path.basename(path.dirname(logFile)),
     mode: config.mode,
     before: { events: result.before.events, bytes: before, windows: result.before.windows ?? 0 },
-    after: { events: result.after.events, bytes: result.after.bytes },
+    after: { events: result.after.events, bytes: result.after.bytes, windows: result.windowsAfter },
     dropped: result.dropped,
     model: result.model,
     backup: path.basename(result.backup),
@@ -264,9 +287,9 @@ export async function trimOne(logFile, config) {
  * @param {string} sessionId - the session id.
  * @returns {string|null} the log path, or null.
  */
-export function logFileOf(root, sessionId) {
+export function logFileOf(root, sessionId, config = {}) {
   if (typeof sessionId !== 'string' || !/^session-[A-Za-z0-9][A-Za-z0-9._-]*$/.test(sessionId)) return null
-  for (const logFile of discoverRoots(root).flatMap((entry) => listLogs(entry))) {
+  for (const logFile of discoverRoots(root, { only: config.isolateRoots === true }).flatMap((entry) => listLogs(entry))) {
     if (path.basename(path.dirname(logFile)) === sessionId) return logFile
   }
   return null
@@ -394,16 +417,22 @@ function fixTitleRefs(events) {
  * @returns {Promise<object>} `{ ok, backup?, events?, error? }`。
  */
 export async function restoreFullFromArchive(logFile, config) {
-  const archived = readArchive(logFile)
+  if (config.dryRun || isSessionLocked(logFile)) return { ok: false, error: 'dryRun 或 session.lock：不改写会话日志' }
+  let archived
+  try {
+    archived = readArchive(logFile)
+  } catch {
+    return { ok: false, error: '档案损坏或读取失败，拒绝部分还原，未写入' }
+  }
   if (archived.length === 0) return { ok: false, error: '这个会话还没有档案（perfectBackup 没开或还没裁剪过）' }
   const live = await readLogAsync(logFile)
   const sorted = [...archived].sort((a, b) => (Number(a?.time) || 0) - (Number(b?.time) || 0))
   const renamed = renumber(sorted)
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const staging = `${logFile}.staging-restorefull-${stamp}`
+  const ordered = fixTitleRefs(renamed.events)
+  await fs.promises.writeFile(staging, await encodeLogAsync(live.header, ordered), { flag: 'wx' })
   try {
-    const ordered = fixTitleRefs(renamed.events)
-    await fs.promises.writeFile(staging, await encodeLogAsync(live.header, ordered))
     const { verifyLog } = await import('./dsh-log-trim.verify-session-log.mjs')
     const checked = await verifyLog(staging)
     if (checked.ok !== true) {
@@ -411,34 +440,43 @@ export async function restoreFullFromArchive(logFile, config) {
       return { ok: false, error: `档案拼出来的日志没过宿主校验，未写入：${bad}` }
     }
     const backup = `${logFile}.precompact-${stamp}`
-    await fs.promises.copyFile(logFile, backup)
-    await fs.promises.rename(staging, logFile)
+    await commitTrim({ staging, backup, sourceVersion: live.sourceVersion }, logFile)
     return { ok: true, backup: path.basename(backup), events: renamed.events.length }
   } finally {
     fs.rmSync(staging, { force: true })
   }
 }
 
-export async function restoreFromBackup(logFile, backupPath, config) {
+export async function restoreFromBackup(logFile, backupPath, config, sourceVersion = logVersion(logFile)) {
+  if (config.dryRun || isSessionLocked(logFile)) return { ok: false, error: 'dryRun 或 session.lock：不改写会话日志' }
   const dir = path.dirname(logFile)
   if (path.dirname(backupPath) !== dir || !path.basename(backupPath).startsWith(path.basename(logFile) + '.precompact-')) {
     return { ok: false, error: '这个备份不属于该会话' }
   }
   if (!fs.existsSync(backupPath)) return { ok: false, error: '备份文件已经不在' }
+  if (!fs.lstatSync(backupPath).isFile()) return { ok: false, error: '备份必须是会话目录内的普通文件' }
   const { verifyLog } = await import('./dsh-log-trim.verify-session-log.mjs')
-  const backupCheck = await verifyLog(backupPath)
-  if (!backupCheck.ok) {
-    const failed = (backupCheck.checks || []).filter((check) => !check.ok).slice(0, 2)
-    return { ok: false, error: '这份备份自己就不合格：' + failed.map((check) => check.name + '：' + check.detail).join('；') }
-  }
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const safety = logFile + '.precompact-' + stamp
-  fs.copyFileSync(logFile, safety)
-  fs.copyFileSync(backupPath, logFile)
-  const restored = await verifyLog(logFile)
-  if (!restored.ok) {
-    fs.copyFileSync(safety, logFile)
-    return { ok: false, error: '还原后的日志没通过校验，已回滚' }
+  const staging = `${logFile}.staging-restore-${stamp}`
+  await fs.promises.copyFile(backupPath, staging, fs.constants.COPYFILE_EXCL)
+  try {
+    // 校验即将提交的副本。宿主只检查日志自身是否合法，不知道目标会话是谁。
+    let header
+    try {
+      header = (await readLogAsync(staging)).header
+    } catch {
+      return { ok: false, error: '这份备份自己就不合格：日志读取失败' }
+    }
+    if (header?.id !== path.basename(dir)) return { ok: false, error: '备份的会话 id 与目标会话不符，未写入' }
+    const backupCheck = await verifyLog(staging)
+    if (!backupCheck.ok) {
+      const failed = (backupCheck.checks || []).filter((check) => !check.ok).slice(0, 2)
+      return { ok: false, error: '这份备份自己就不合格：' + failed.map((check) => check.name + '：' + check.detail).join('；') }
+    }
+    await commitTrim({ staging, backup: safety, sourceVersion }, logFile)
+  } finally {
+    fs.rmSync(staging, { force: true })
   }
   pruneBackups(logFile, config.backupKeep)
   return { ok: true, safety: path.basename(safety) }
@@ -447,15 +485,16 @@ export async function restoreFromBackup(logFile, backupPath, config) {
 /**
  * Repair one log at boot if the host would refuse to load it.
  *
- * The checks run the loader itself (a real `Session` construction), so "the
- * verifier said yes" and "the host can open it" are the same answer. The newest
- * backup that verifies is restored; nothing else is touched.
+ * Restore only on confirmed structural corruption. Local policy, missing host
+ * capabilities and read failures cannot authorize an automatic rollback.
  *
  * @param {string} logFile - the session's log.
  * @param {object} config - the resolved config.
  * @returns {Promise<object|null>} a repaired record, or null when nothing was wrong.
  */
 export async function repairIfCorrupt(logFile, config) {
+  if (config.dryRun || isSessionLocked(logFile)) return null
+  const sourceVersion = logVersion(logFile)
   const { verifyLog } = await import('./dsh-log-trim.verify-session-log.mjs')
   let failed
   try {
@@ -465,8 +504,11 @@ export async function repairIfCorrupt(logFile, config) {
   }
   if (failed.ok) return null
   const detail = (failed.checks || []).filter((check) => !check.ok).map((check) => check.name + '：' + check.detail).slice(0, 2).join('；')
+  if (failed.corruptionConfirmed !== true) {
+    return { sessionId: path.basename(path.dirname(logFile)), reason: `未确认日志损坏，未还原：${detail}`, failed: true }
+  }
   for (const backup of backupsOf(logFile)) {
-    const result = await restoreFromBackup(logFile, backup, config)
+    const result = await restoreFromBackup(logFile, backup, config, sourceVersion)
     if (result.ok) {
       return {
         sessionId: path.basename(path.dirname(logFile)),
@@ -553,7 +595,7 @@ export function dropProjectionCache(logFile, config) {
  * @returns {Promise<object|null>} 修了什么；没有孤儿轮次时返回 null。
  */
 export async function repairOrphanGoalRounds(logFile, config) {
-  if (isSessionLocked(logFile)) return null
+  if (config.dryRun || isSessionLocked(logFile)) return null
   const original = await readLogAsync(logFile)
   const orphans = orphanGoalRounds(original.events)
   if (orphans.length === 0) return null
@@ -561,7 +603,7 @@ export async function repairOrphanGoalRounds(logFile, config) {
   const stamp = new Date().toISOString().replace(/[:.]/g, '-')
   const backup = `${logFile}.precompact-${stamp}`
   const staging = `${logFile}.staging-${stamp}`
-  await fs.promises.writeFile(staging, await encodeLogAsync(original.header, repaired))
+  await fs.promises.writeFile(staging, await encodeLogAsync(original.header, repaired), { flag: 'wx' })
   const { verifyLog } = await import('./dsh-log-trim.verify-session-log.mjs')
   const verified = await verifyLog(staging)
   if (!verified.ok) {
@@ -574,6 +616,7 @@ export async function repairOrphanGoalRounds(logFile, config) {
   }
   const afterBytes = fs.statSync(staging).size
   const summary = await commitTrim({
+    sourceVersion: original.sourceVersion,
     staging,
     backup,
     summary: {
@@ -598,11 +641,11 @@ export async function repairOrphanGoalRounds(logFile, config) {
   }
 }
 
-export function listBackups(root, limit = 40) {
+export function listBackups(root, limit = 40, config = {}) {
   const found = []
   let total = 0
   let bytes = 0
-  for (const logFile of discoverRoots(root).flatMap((entry) => listLogs(entry))) {
+  for (const logFile of discoverRoots(root, { only: config.isolateRoots === true }).flatMap((entry) => listLogs(entry))) {
     const dir = path.dirname(logFile)
     const prefix = `${path.basename(logFile)}.precompact-`
     let names = []
@@ -798,7 +841,9 @@ export function resolveConfig(raw = {}) {
     if (typeof value === 'boolean') merged[key] = value
     else if (typeof value === 'number' && Number.isFinite(value) && value >= 0) merged[key] = value
   }
+  if (merged.isolateRoots && !merged.sessionsRoot.trim()) throw new Error('隔离维护必须指定 sessionsRoot')
   if (merged.sessionsRoot === '') merged.sessionsRoot = path.join(os.homedir(), '.dsh', 'sessions')
+  if (merged.isolateRoots) merged.recordLedger = false
   return merged
 }
 
@@ -888,33 +933,7 @@ export function writeMemory(memory) {
 
 
 export function listLogs(root) {
-  if (!fs.existsSync(root)) return []
-  const out = []
-  for (const workspace of fs.readdirSync(root)) {
-    const workspaceDir = path.join(root, workspace)
-    let entries
-    try {
-      if (!fs.statSync(workspaceDir).isDirectory()) continue
-      entries = fs.readdirSync(workspaceDir)
-    } catch {
-      continue
-    }
-    for (const entry of entries) {
-      const sessionDir = path.join(workspaceDir, entry)
-      let files
-      try {
-        if (!fs.statSync(sessionDir).isDirectory()) continue
-        files = fs.readdirSync(sessionDir)
-      } catch {
-        continue
-      }
-      for (const file of files) {
-        if (!isCurrentLog(file)) continue
-        out.push(path.join(sessionDir, file))
-      }
-    }
-  }
-  return out
+  return listCurrentLogs(root)
 }
 
 /**
@@ -1024,7 +1043,8 @@ export function pruneBackups(logFile, keep) {
 export async function runScan(config, logger = {}) {
   const started = Date.now()
   const summary = { startedAt: new Date().toISOString(), scanned: 0, trimmed: [], skipped: [], failed: [], repaired: [], savedBytes: 0, dryRun: config.dryRun }
-  const memory = readMemory()
+  if (!config.enabled) return { ...summary, roots: [], legacy: { files: 0, bytes: 0 }, ms: 0 }
+  const memory = config.isolateRoots ? {} : readMemory()
   const remember = {}
   const roots = discoverRoots(config.sessionsRoot, { only: config.isolateRoots === true })
   summary.roots = roots
@@ -1053,9 +1073,15 @@ export async function runScan(config, logger = {}) {
     // from the list. Check it against the loader itself and put the newest good
     // backup back before ordinary trimming has a chance to touch it.
     if (config.repairOnBoot !== false && !config.dryRun) {
-      const repaired = await repairIfCorrupt(logFile, config)
+      let repaired
+      try {
+        repaired = await repairIfCorrupt(logFile, config)
+      } catch (error) {
+        summary.failed.push({ sessionId, reason: error instanceof Error ? error.message : String(error) })
+        continue
+      }
       if (repaired !== null) {
-        if (repaired.failed === true) summary.failed.push({ sessionId, reason: `日志装不上，也没有可用备份：${repaired.reason}` })
+        if (repaired.failed === true) summary.failed.push({ sessionId, reason: repaired.reason })
         else summary.repaired.push(repaired)
         continue
       }
@@ -1117,7 +1143,7 @@ export async function runScan(config, logger = {}) {
     // 宿主的格式校验管不到目标语义：被重写过的日志能正常打开，却可能只剩目标轮次
     // 而没有 goal/change，于是 /goal 永远报 "goal replay failed ... not the next
     // admitted round"。这一步先把它修好；小日志不可能积累出一整段目标轮次，跳过。
-    if (config.repairOnBoot !== false && bytes >= 64 * 1024) {
+    if (!config.dryRun && config.repairOnBoot !== false && bytes >= 64 * 1024) {
       try {
         const goalFixed = await repairOrphanGoalRounds(logFile, config)
         if (goalFixed !== null) summary.repaired.push(goalFixed)
@@ -1128,9 +1154,9 @@ export async function runScan(config, logger = {}) {
     // 编辑插件留下的载体不归这里管：折叠那件事已经搬到 dsh-log-flatten。
     // 这里只做两件与「宿主自己的残留」有关的事：清流式回放、裁窗口。
     // 清流式回放是独立一步：它不依赖裁窗口，也不改行数/轮次/表面。
-    if (config.streamOnBoot === true) {
+    if (!config.dryRun && config.streamOnBoot === true) {
       try {
-        const cleaned = await applyStreamOnly(logFile, 0)
+        const cleaned = await applyStreamOnly(logFile, 0, { record: config.recordLedger })
         if (cleaned !== null) {
           summary.trimmed.push({
             sessionId,
@@ -1154,7 +1180,7 @@ export async function runScan(config, logger = {}) {
     // “清理已被遮蔽的事件”（要重编号，默认关）：它只删界面早就不显示的行，
     // 不改轮次也不碰载体。折叠（dsh-log-flatten 那件事）原本也会顺手把它们带走，
     // 所以以前这一步是冗余的；折叠搬走之后它就是独立的省空间手段了。
-    if (config.losslessOnBoot === true) {
+    if (!config.dryRun && config.losslessOnBoot === true) {
       try {
         const plan = await planLossless(logFile, config)
         if (plan.should) {
@@ -1176,124 +1202,28 @@ export async function runScan(config, logger = {}) {
         continue
       }
     }
-    // 裁窗口关掉时，仍然可以只做“清理流式回放”这一件事（不裁、不改轮次）。
-    if (config.trimOnBoot === false) {
-      try {
-        const cleaned = await applyStreamOnly(logFile, 0)
-        if (cleaned !== null) {
-          summary.trimmed.push({
-            sessionId,
-            reason: `清空 ${cleaned.events} 条旧回合的流式回放`,
-            before: cleaned.before,
-            after: cleaned.after,
-            backup: cleaned.backup,
-            prunedBackups: pruneBackups(logFile, config.backupKeep),
-          })
-        } else {
-          summary.skipped.push({ sessionId, reason: '没有可清的流式回放' })
-        }
-      } catch (error) {
-        summary.failed.push({ sessionId, reason: `清理失败：${error instanceof Error ? error.message : String(error)}` })
-      }
-      continue
-    }
-    let report
-    let lossless = null
+    if (config.trimOnBoot === false) continue
     try {
-      if (config.mode === 'window') {
-        report = await estimate(logFile, config.keepWindows)
-      } else {
-        lossless = await planLossless(logFile, config)
-        report = lossless.report
-      }
-    } catch (error) {
-      summary.failed.push({ sessionId, reason: `读不出来：${error instanceof Error ? error.message : String(error)}` })
-      continue
-    }
-    const plan = config.mode === 'window' ? planTrim(report, config) : lossless
-    if (!plan.should && config.mode === 'window' && report.cutSeq === null && report.windows > config.keepWindows) {
-      // No lossless window cut exists (a replace's target lives in the window
-      // that would go). Rebuilding the log from the surface erases those records
-      // and lands the session at the same number of windows without touching
-      // what the model reads - but it is also the only path that invents rows,
-      // and every implicit contract it has to restate (row time, the assistant
-      // stream, the protected system head) is one more way to produce a log the
-      // host refuses. It destroyed three sessions that way, so it is opt-in.
-      if (config.rebuildFallback !== true) {
-        // 不造行：退回“只删已遮蔽事件”，把日志收敛成模型看到的那一份表面。
-        // 这条路径一行都不新增，宿主的隐式契约不需要重述。
-        let plan = null
-        try {
-          plan = await planLossless(logFile, config)
-        } catch {
-          plan = null
-        }
-        if (plan !== null && plan.should) {
-          try {
-            const applied = await applyLossless(logFile, config, plan)
-            summary.savedBytes += Math.max(0, applied.before.bytes - applied.after.bytes)
-            summary.trimmed.push({
-              sessionId,
-              reason: `没有无损切点，只删已遮蔽事件（${applied.before.events} → ${applied.after.events} 条）`,
-              before: applied.before.bytes,
-              after: applied.after.bytes,
-              events: [applied.before.events, applied.after.events],
-              windows: report.windows,
-              backup: applied.backup,
-              prunedBackups: pruneBackups(logFile, config.backupKeep),
-            })
-            continue
-          } catch (error) {
-            summary.failed.push({ sessionId, reason: error instanceof Error ? error.message : String(error) })
-          }
-        }
-        const reason = '没有无损切点；只删已遮蔽事件也没到阈值'
-        remember[logFile] = { stamp: MEMORY_STAMP, size: bytes, mtimeMs, verdict: 'skip', reason, title: report.title }
-        summary.skipped.push({ sessionId, reason })
+      const { reason, report, result, dryRun, locked } = await trimIdleSession(logFile, config)
+      if (dryRun) {
+        summary.trimmed.push({ sessionId, dryRun, reason, before: report.bytes, after: report.bytes, events: [report.events, report.events - report.droppable] })
         continue
       }
-      try {
-        const rebuilt = await applyRebuild(logFile, config)
-        summary.savedBytes += Math.max(0, rebuilt.before.bytes - rebuilt.after.bytes)
-        summary.trimmed.push({
-          sessionId,
-          reason: `没有无损切点，改写日志（${rebuilt.before.events} → ${rebuilt.after.events} 条）`,
-          before: rebuilt.before.bytes,
-          after: rebuilt.after.bytes,
-          events: [rebuilt.before.events, rebuilt.after.events],
-          windows: report.windows,
-          backup: rebuilt.backup,
-          prunedBackups: pruneBackups(logFile, config.backupKeep),
-        })
-      } catch (error) {
-        summary.failed.push({ sessionId, reason: error instanceof Error ? error.message : String(error) })
+      if (!result) {
+        if (report) remember[logFile] = { stamp: MEMORY_STAMP, size: bytes, mtimeMs, verdict: 'skip', reason, title: report.title }
+        summary.skipped.push({ sessionId, reason, ...(locked ? { logFile } : {}) })
+        continue
       }
-      continue
-    }
-    if (!plan.should) {
-      remember[logFile] = { stamp: MEMORY_STAMP, size: bytes, mtimeMs, verdict: 'skip', reason: plan.reason, title: report.title }
-      summary.skipped.push({ sessionId, reason: plan.reason })
-      continue
-    }
-    if (config.dryRun) {
-      summary.trimmed.push({ sessionId, dryRun: true, reason: plan.reason, before: report.bytes, after: report.bytes, events: [report.events, report.events - report.droppable] })
-      continue
-    }
-    try {
-      const beforeEvents = config.mode === 'window' && config.recordLedger !== false ? await safeEvents(logFile) : []
-      const result = config.mode === 'window' ? await applyWindowSplit(logFile) : await applyLossless(logFile, config, lossless)
-      if (config.mode === 'window') await noteWindowTrim(logFile, result, config.recordLedger, beforeEvents, await safeEvents(logFile))
-      const pruned = pruneBackups(logFile, config.backupKeep)
       summary.savedBytes += Math.max(0, result.before.bytes - result.after.bytes)
       summary.trimmed.push({
         sessionId,
-        reason: plan.reason,
+        reason,
         before: result.before.bytes,
         after: result.after.bytes,
         events: [result.before.events, result.after.events],
         windows: result.before.windows,
         backup: path.basename(result.backup),
-        prunedBackups: pruned,
+        prunedBackups: result.prunedBackups,
       })
     } catch (error) {
       const text = error instanceof Error ? error.message : String(error)
@@ -1302,7 +1232,7 @@ export async function runScan(config, logger = {}) {
       else summary.failed.push({ sessionId, reason: text })
     }
   }
-  if (!config.dryRun) writeMemory(remember)
+  if (!config.dryRun && !config.isolateRoots) writeMemory(remember)
   summary.ms = Date.now() - started
   const line = `扫 ${summary.scanned} 个会话：裁 ${summary.trimmed.length}，跳过 ${summary.skipped.length}，失败 ${summary.failed.length}，省 ${(summary.savedBytes / 1048576).toFixed(1)} MB（${summary.ms} ms）`
   if (typeof logger.info === 'function') logger.info(`[dsh-log-trim] ${line}`)
@@ -1347,12 +1277,21 @@ async function measureSession(logFile) {
  * @param {object} config - 生效配置。
  * @param {object} logger - 日志接口。
  */
-async function onSessionTouch(logFile, config, logger) {
+export async function onSessionTouch(logFile, config, logger, retry = false) {
+  if (!config.enabled || config.dryRun || !config.watchCompaction || config.mode !== 'window') return
+  if (!isWatchedLog(config.sessionsRoot, logFile)) return
   if (compactionWatch.running.has(logFile) === true) return
   if (fs.existsSync(logFile) === false) return
+  // A symlink inside an otherwise valid path must not escape this watcher.
+  try {
+    const root = fs.realpathSync(config.sessionsRoot)
+    if (fs.realpathSync(logFile) !== path.join(root, path.relative(config.sessionsRoot, logFile))) return
+  } catch {
+    return
+  }
   const state = compactionWatch.states.get(logFile)
   let windows
-  if (state === undefined) {
+  if (state === undefined || retry) {
     // 第一次见到：做一次全量基线（每个会话一辈子一次）。
     try {
       const measured = await measureSession(logFile)
@@ -1380,9 +1319,11 @@ async function onSessionTouch(logFile, config, logger) {
   }
   compactionWatch.running.add(logFile)
   try {
-    const result = await applyWindowSplit(logFile, { streamKeepTurns: 0 })
+    const { result, locked } = await trimIdleSession(logFile, config)
+    if (locked) compactionWatch.pending.add(logFile)
+    if (!result) return
     // 切完用**实测**窗口数覆盖计数，不做推算。
-    const next = Number.isFinite(result.windowsAfter) ? result.windowsAfter : keepWindowsFor(windows)
+    const next = Number.isFinite(result.after.windows) ? result.after.windows : keepWindowsFor(windows)
     const current = compactionWatch.states.get(logFile)
     compactionWatch.states.set(logFile, {
       windows: next,
@@ -1401,12 +1342,12 @@ async function onSessionTouch(logFile, config, logger) {
 }
 
 /** 待办队列：被宿主持有的会话，解锁后立刻切。 */
-function watchPending(config, logger) {
+function watchPending(getConfig, logger) {
   const timer = setInterval(() => {
     for (const logFile of [...compactionWatch.pending]) {
       if (fs.existsSync(logFile) === false || isSessionLocked(logFile)) continue
       compactionWatch.pending.delete(logFile)
-      void onSessionTouch(logFile, config, logger)
+      void onSessionTouch(logFile, getConfig(), logger, true)
     }
   }, 30000)
   return () => clearInterval(timer)
@@ -1463,10 +1404,10 @@ export function duplicateStudioInstall(home = os.homedir()) {
 export function apply(ctx, config = {}) {
   // The card can change these while the host runs, so the resolved values live in
   // a box the routes can replace instead of a frozen const.
-  let resolved = resolveConfig({ ...config, ...readSavedConfig() })
+  let resolved = resolveConfig(config.isolateRoots === true ? config : { ...config, ...readSavedConfig() })
   const state = { last: null, running: false }
   // 双份安装：聚合包里已经内嵌了一份裁剪器，再单装一份会各跑一遍启动扫描。
-  const duplicate = duplicateStudioInstall()
+  const duplicate = !resolved.isolateRoots && duplicateStudioInstall()
   if (duplicate && typeof ctx.logger?.warn === 'function') {
     ctx.logger.warn('[dsh-log-trim] 检测到同时安装了 dsh-as-aistudio（内置本插件）：两份会各跑一次启动扫描，建议只留一份')
   }
@@ -1481,27 +1422,9 @@ export function apply(ctx, config = {}) {
       await new Promise((resolve) => setTimeout(resolve, 750))
       try {
         const live = resolved
-        if (!live.enabled) return
-        const logFile = logFileOf(live.sessionsRoot, sessionId)
-        if (logFile === null || isSessionLocked(logFile)) return
-        const report = await estimate(logFile, live.keepWindows)
-        if (report.windows <= live.keepWindows) return
-        if (live.mode === 'rebuild') {
-          await applyRebuild(logFile, live)
-          return
-        }
-        if (live.mode === 'window') {
-          const plan = planTrim(report, live)
-          if (plan.should) {
-            const beforeEvents = live.recordLedger === false ? [] : await safeEvents(logFile)
-            const done = await applyWindowSplit(logFile, { streamKeepTurns: 0 })
-            await noteWindowTrim(logFile, done, live.recordLedger, beforeEvents, await safeEvents(logFile))
-          }
-          else await applyRebuild(logFile, live)
-          return
-        }
-        const plan = await planLossless(logFile, live)
-        if (plan.should) await applyLossless(logFile, live, plan)
+        if (!live.enabled || live.dryRun) return
+        const logFile = logFileOf(live.sessionsRoot, sessionId, live)
+        if (logFile !== null) await trimIdleSession(logFile, live)
       } catch {
         // Best effort: a failed rewrite leaves the log exactly as it was.
       }
@@ -1581,7 +1504,7 @@ export function apply(ctx, config = {}) {
       } catch (error) {
         if (typeof ctx.logger?.warn === 'function') ctx.logger.warn(`[dsh-log-trim] 监听未启动：${error instanceof Error ? error.message : String(error)}`)
       }
-      stops.push(watchPending(resolved, ctx.logger ?? {}))
+      stops.push(watchPending(() => resolved, ctx.logger ?? {}))
       return () => {
         for (const stop of stops) stop()
       }
@@ -1600,7 +1523,7 @@ export function apply(ctx, config = {}) {
           const summary = await run()
           if (!cancelled && summary && Array.isArray(summary.skipped)) {
             const locked = summary.skipped.filter((item) => typeof item?.logFile === 'string' && String(item.reason ?? '').includes('session.lock'))
-            if (locked.length > 0) watchUnlocked(locked, resolved, ctx, cancelled, () => cancelled)
+            if (locked.length > 0) watchUnlocked(locked, () => resolved, ctx, cancelled, () => cancelled)
           }
         } catch (error) {
           if (!cancelled && typeof ctx.logger?.warn === 'function') {
@@ -1705,8 +1628,11 @@ export function apply(ctx, config = {}) {
           if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'GET or POST' })
           try {
             const body = await readJsonBody(req)
-            const next = reload(body !== null && typeof body === 'object' ? body : {})
-            const saved = writeSavedConfig(next)
+            const patch = body !== null && typeof body === 'object' ? body : {}
+            const next = reload(resolved.isolateRoots
+              ? { ...patch, isolateRoots: true, sessionsRoot: resolved.sessionsRoot }
+              : patch)
+            const saved = next.isolateRoots ? false : writeSavedConfig(next)
             sendJson(res, 200, { ok: true, config: next, saved })
           } catch (error) {
             sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) })
@@ -1715,9 +1641,8 @@ export function apply(ctx, config = {}) {
       }),
     )
 
-    // Trim ONE session, now. This is the "choose a conversation and compress it"
-    // entry the card and the tooling use: it refuses a held session, verifies the
-    // result before writing, and keeps the original as a backup.
+    // 试运行必须在释放会话之前拒绝，不能仅靠最终写入点拦截。
+    const refuseDryRun = (res) => sendJson(res, 409, { ok: false, error: 'dryRun：不释放会话或改动日志' })
     fiber.effect(() =>
       webServer.register({
         kind: 'exact',
@@ -1730,7 +1655,8 @@ export function apply(ctx, config = {}) {
             const sessionId = String((body && body.sessionId) || '').trim()
             const backup = String((body && body.backup) || '').trim()
             if (sessionId === '' || backup === '') return sendJson(res, 400, { ok: false, error: 'sessionId 和 backup 都要有' })
-            const logFile = logFileOf(resolved.sessionsRoot, sessionId)
+            if (resolved.dryRun) return refuseDryRun(res)
+            const logFile = logFileOf(resolved.sessionsRoot, sessionId, resolved)
             if (logFile === null) return sendJson(res, 404, { ok: false, error: '找不到这个会话的日志' })
             let release = null
             if (isSessionLocked(logFile)) {
@@ -1759,7 +1685,7 @@ export function apply(ctx, config = {}) {
             const url = new URL(req.url ?? '/', 'http://localhost')
             const sessionId = String(url.searchParams.get('sessionId') ?? '').trim()
             if (sessionId === '') return sendJson(res, 400, { ok: false, error: 'sessionId required' })
-            const logFile = logFileOf(resolved.sessionsRoot, sessionId)
+            const logFile = logFileOf(resolved.sessionsRoot, sessionId, resolved)
             if (logFile === null) return sendJson(res, 404, { ok: false, error: '找不到这个会话的日志' })
             const info = archiveInfo(logFile)
             return sendJson(res, 200, { ok: true, enabled: resolved.perfectBackup === true, archive: info })
@@ -1781,7 +1707,8 @@ export function apply(ctx, config = {}) {
             const body = await readJsonBody(req)
             const sessionId = String((body && body.sessionId) || '').trim()
             if (sessionId === '') return sendJson(res, 400, { ok: false, error: 'sessionId required' })
-            const logFile = logFileOf(resolved.sessionsRoot, sessionId)
+            if (resolved.dryRun) return refuseDryRun(res)
+            const logFile = logFileOf(resolved.sessionsRoot, sessionId, resolved)
             if (logFile === null) return sendJson(res, 404, { ok: false, error: '找不到这个会话的日志' })
             let release = null
             if (isSessionLocked(logFile)) {
@@ -1810,7 +1737,8 @@ export function apply(ctx, config = {}) {
             const body = await readJsonBody(req)
             const sessionId = String((body && body.sessionId) || '').trim()
             if (sessionId === '') return sendJson(res, 400, { ok: false, error: 'sessionId required' })
-            const logFile = logFileOf(resolved.sessionsRoot, sessionId)
+            if (resolved.dryRun) return refuseDryRun(res)
+            const logFile = logFileOf(resolved.sessionsRoot, sessionId, resolved)
             if (logFile === null) return sendJson(res, 404, { ok: false, error: '找不到这个会话的日志' })
             const keep = Number.isSafeInteger(body && body.keep) && body.keep > 0 ? Math.min(body.keep, 50) : resolved.keepWindows
             // A session the user has open is held by the host, and the log is
@@ -1860,14 +1788,15 @@ export function apply(ctx, config = {}) {
         handler: async (req, res) => {
           if (!isLoopback(req)) return sendJson(res, 403, { ok: false, error: 'loopback only' })
           try {
-            const roots = discoverRoots(resolved.sessionsRoot)
+            const body = req.method === 'POST' ? await readJsonBody(req) : null
+            if (req.method === 'POST' && resolved.dryRun) return refuseDryRun(res)
+            const roots = discoverRoots(resolved.sessionsRoot, { only: resolved.isolateRoots === true })
             const legacy = roots.flatMap((root) => listLegacy(root))
             const total = legacy.reduce((sum, item) => sum + item.bytes, 0)
             if (req.method === 'GET') {
               return sendJson(res, 200, { ok: true, files: legacy.length, bytes: total, list: legacy.slice(0, 40).map((item) => ({ ...item, path: item.path })) })
             }
             if (req.method !== 'POST') return sendJson(res, 405, { ok: false, error: 'GET or POST' })
-            const body = await readJsonBody(req)
             if (body === null || body.confirm !== true) {
               return sendJson(res, 400, { ok: false, error: '删除旧格式日志要显式确认：{\"confirm\":true}', files: legacy.length, bytes: total })
             }
@@ -1909,7 +1838,7 @@ export function apply(ctx, config = {}) {
           } catch {
             sessionId = null
           }
-          const ledger = readLedger()
+          const ledger = resolved.isolateRoots ? { version: LEDGER_VERSION, sessions: {} } : readLedger()
           if (sessionId === null || sessionId === '') return sendJson(res, 200, { ok: true, ...ledger })
           const entry = ledger.sessions[sessionId] ?? null
           return sendJson(res, 200, { ok: true, sessionId, trim: entry })
@@ -1925,9 +1854,9 @@ export function apply(ctx, config = {}) {
           if (!isLoopback(req)) return sendJson(res, 403, { ok: false, error: 'loopback only' })
           if (req.method !== 'GET') return sendJson(res, 405, { ok: false, error: 'GET only' })
           try {
-            const listed = listBackups(resolved.sessionsRoot)
+            const listed = listBackups(resolved.sessionsRoot, 40, resolved)
             // 标题来自扫描记忆（每个日志读过一次就记下了），不为了显示它再读一遍日志。
-            const memory = readMemory()
+            const memory = resolved.isolateRoots ? {} : readMemory()
             const titles = new Map()
             for (const [file, entry] of Object.entries(memory)) {
               if (entry && typeof entry.title === 'string' && entry.title !== '') {

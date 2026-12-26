@@ -1,6 +1,6 @@
 // dsh-log-trim host half (dsh-log-trim.archive.js), VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-log-trim/lib/archive.js  (v0.8.7, sha256 36448b5b6cc2a6c3)
+// Source: ../dsh-log-trim/lib/archive.js  (v0.8.8, sha256 34f85ddb1dcafc89)
 // Regenerate with `npm run vendor`; test/sync.test.js fails when this is stale.
 //
 // src/shell.js imports the copy named after the component, which is why the
@@ -55,17 +55,8 @@ function eventKey(event) {
   return `${event.type}|${createHash('sha1').update(payload).digest('hex').slice(0, 20)}`
 }
 
-/** 按 zstd 魔数切帧。 */
-function frameOffsets(buf) {
-  const starts = []
-  for (let i = 0; i + 4 <= buf.length; i += 1) {
-    if (buf[i] === 0x28 && buf[i + 1] === 0xb5 && buf[i + 2] === 0x2f && buf[i + 3] === 0xfd) starts.push(i)
-  }
-  return starts
-}
-
 /**
- * 读档案里的全部事件（跨帧，逐帧解）。
+ * 读档案里的全部事件。追加和还原都必须拒绝残缺的档案，不能用幸存的前缀代替全本。
  *
  * @param {string} logFile - 会话日志路径。
  * @returns {object[]} 事件数组；没有档案时为空。
@@ -75,29 +66,28 @@ export function readArchive(logFile) {
   let buf
   try {
     buf = fs.readFileSync(file)
-  } catch {
-    return []
+  } catch (error) {
+    if (error.code === 'ENOENT') return []
+    throw error
   }
-  const starts = frameOffsets(buf)
+  if (buf.length === 0) throw new Error('档案为空文件')
+  const decoder = new TextDecoder('utf-8', { fatal: true })
   const events = []
-  for (let index = 0; index < starts.length; index += 1) {
-    const end = index + 1 < starts.length ? starts[index + 1] : buf.length
-    let text
-    try {
-      text = zlib.zstdDecompressSync(buf.subarray(starts[index], end)).toString('utf8')
-    } catch {
-      continue
-    }
-    for (const line of text.split('\n')) {
-      if (line.trim() === '') continue
-      let event
-      try {
-        event = JSON.parse(line)
-      } catch {
-        continue
+  // Node 24 可在第一帧解完后直接返回，即使后面还有损坏的字节。按实际消耗量推进，
+  // 不搜索下一个魔数：既不能跳过坏帧，也不能把压缩数据里的同名字节误判成帧头。
+  for (let offset = 0; offset < buf.length;) {
+    const { buffer, engine } = zlib.zstdDecompressSync(buf.subarray(offset), { info: true })
+    const used = engine.bytesWritten
+    if (!Number.isSafeInteger(used) || used <= 0 || used > buf.length - offset) throw new Error('无法确定档案帧长度')
+    offset += used
+    const text = decoder.decode(buffer)
+    if (!text.endsWith('\n')) throw new Error('档案帧缺少完整事件行')
+    for (const line of text.slice(0, -1).split('\n')) {
+      const event = JSON.parse(line)
+      if (typeof event?.type !== 'string' || !event.type || event.type === 'session' ||
+          !Number.isSafeInteger(event.seq) || event.seq < 0 || !Number.isSafeInteger(event.time) || !Object.hasOwn(event, 'data')) {
+        throw new Error('档案中有无效事件')
       }
-      // 档案里只存事件；万一混进了会话头，跳过它。
-      if (event.type === 'session') continue
       events.push(event)
     }
   }
