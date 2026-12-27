@@ -42,7 +42,7 @@ test('the package declares the bundle and client contract', () => {
   // The loader reads only the top-level semver range, including prereleases.
   assert.equal(manifest.engines.dsh, '^0.4.0-alpha.1')
   assert.equal(manifest.dsh.engines, undefined)
-  assert.deepEqual(Object.keys(manifest.dsh.compatibility.dshReleases), ['0.4.0-alpha.1', '0.4.0-alpha.2'])
+  assert.deepEqual(Object.keys(manifest.dsh.compatibility.dshReleases), ['0.4.0-alpha.1', '0.4.0-alpha.2', '0.4.0-rc.1'])
   assert.equal(manifest.exports['.'], './src/index.js')
   assert.equal(manifest.exports['./client'], './src/client.js')
 })

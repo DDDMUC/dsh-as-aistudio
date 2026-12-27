@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
     const RERUN_PREFIX = '/dsh-rerun-turn'
 
     /** Keep in sync with package.json and lib/index.js. */
-    const PLUGIN_VERSION = '0.6.11'
+    const PLUGIN_VERSION = '0.6.12'
 
     // --- copy -----------------------------------------------------------------
 
@@ -5654,7 +5654,7 @@ window.__ModuleLoader__.load({
     const ROUTE_PREFIX = '/dsh-rerun-turn'
 
     /** Keep in sync with package.json and lib/index.js. */
-    const PLUGIN_VERSION = '0.3.5'
+    const PLUGIN_VERSION = '0.3.6'
 
     // --- copy -----------------------------------------------------------------
 
@@ -14315,7 +14315,7 @@ function removeHost(row) {
     const NS = 'dsh-as-aistudio'
 
     /** Keep in sync with package.json and src/components.js. */
-    const PLUGIN_VERSION = '0.7.1'
+    const PLUGIN_VERSION = '0.7.2'
 
     /** Presence marker the live verifier reads. */
     const DEBUG_KEY = '__DSH_AS_AISTUDIO__'
