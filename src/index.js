@@ -51,7 +51,7 @@ const ROUTE_PREFIX = '/api/dsh-as-aistudio'
  * this so there is exactly one answer to the question.
  *
  * @param namespace - the imported component module.
- * @returns the plugin to hand to ctx.plugin, or null.
+ * @returns the plugin to hand to ctx.use / ctx.plugin, or null.
  */
 export function pluginOf(namespace) {
   if (namespace === null || namespace === undefined) return null
@@ -186,7 +186,11 @@ const FIBER_UNLOADING = 5
  */
 export function fiberStateOf(fiber) {
   if (fiber === null || fiber === undefined) return 'none'
-  if (fiber.uid === null || fiber.uid === undefined) return 'disposed'
+  // Cordis 4.3（DSH 0.4.1）起用 `isDisposed` 判断释放，`uid` 只是保留的
+  // @deprecated 别名（释放后返回 null）。优先读 `isDisposed`，老宿主没有这个
+  // 属性时回落到 `uid`（`uid` 缺失也沿用旧口径判为已释放）。
+  const disposed = typeof fiber.isDisposed === 'boolean' ? fiber.isDisposed : fiber.uid === null || fiber.uid === undefined
+  if (disposed) return 'disposed'
   if (typeof fiber.state !== 'number') return 'unknown'
   if (fiber.state === FIBER_ACTIVE) return 'active'
   if (fiber.state === FIBER_FAILED) return 'failed'

@@ -98,3 +98,26 @@ test('a component that fails to start makes the row fail, not a bare no-op', asy
   stub.ctx.plugin = () => Promise.reject(new Error('a tool is already registered'))
   await assert.rejects(() => apply(stub.ctx, { plugin: 'dsh-markdown-bubble' }), /a tool is already registered/)
 })
+
+test('the shell prefers ctx.use on Cordis 4.3 hosts and falls back to ctx.plugin on older ones', async () => {
+  // Cordis 4.3（DSH 0.4.1）的 ctx.plugin 只是转调 ctx.use 的 @deprecated 别名。
+  const useCalls = []
+  let pluginCalled = false
+  await apply(
+    {
+      use: async (plugin) => {
+        useCalls.push(plugin)
+        return { dispose() {} }
+      },
+      plugin: async () => {
+        pluginCalled = true
+      },
+    },
+    { plugin: 'dsh-markdown-bubble' },
+  )
+  assert.equal(useCalls.length, 1, 'ctx.use mounts the component once')
+  assert.equal(pluginCalled, false, 'ctx.plugin is not called when ctx.use exists')
+  assert.equal(typeof useCalls[0] === 'function' || typeof useCalls[0]?.apply === 'function', true)
+
+  // 旧宿主只有 ctx.plugin（shell.test.js 前面的用例已覆盖纯 plugin stub 路径）。
+})

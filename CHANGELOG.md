@@ -2,6 +2,21 @@
 
 本文档按语言分节；每条对应一个版本号。
 
+**0.7.3** —— 跟进 DSH 0.4.1 的 Cordis 生命周期接口（兼容 0.4.0）。
+
+- `src/shell.js` 挂载子组件优先使用 `ctx.use()`：Cordis 4.3（DSH 0.4.1）把它定为
+  `ctx.plugin()` 的替代名，`ctx.plugin` 目前仍是 `@deprecated` 别名。旧宿主没有
+  `ctx.use` 时继续回落到 `ctx.plugin`，两种宿主都能挂载。
+- `src/index.js` 的 `fiberStateOf` 判断行是否已释放时优先读 `fiber.isDisposed`：
+  Cordis 4.3 里 `fiber.uid` 是 `@deprecated` 别名，未来移除后若继续依赖它，活跃的
+  组件行会被误报成 `disposed`，导致浏览器端不给该组件挂按钮。没有 `isDisposed`
+  的老宿主继续按 `uid` 判断。
+- `engines.dsh` 保持 `^0.4.0-alpha.1`：宿主的兼容性闸门带 `includePrerelease: true`
+  判定，实测覆盖 `0.4.0-alpha.1` / `rc.1` / `rc.2` / `0.4.1-alpha.1` 且拒绝 `0.5.0-alpha.1`。
+  `compatibility.dshReleases` 补 `0.4.0-rc.2` 与 `0.4.1-alpha.1`。
+- `HANDOFF.md` 加入 `.gitignore`（本地交接记录，含本机路径，不进公开仓库）。
+- 新增测试：无 `uid` 但有 `isDisposed` 的新旧 fiber 状态判定、shell 优先走 `ctx.use`。
+
 **0.7.2** —— 适配 DSH 0.4.0-rc.1。
 
 - 更新编辑与重跑组件声明，独立安装支持 `^0.4.0-rc.1`。

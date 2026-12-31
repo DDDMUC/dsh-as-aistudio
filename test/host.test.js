@@ -166,6 +166,11 @@ test('a fiber state is a word, never a raw constant', () => {
   assert.equal(fiberStateOf({ uid: 1, state: 3 }), 'failed')
   assert.equal(fiberStateOf({ uid: 1, state: 5 }), 'stopping')
   assert.equal(fiberStateOf({ uid: null, state: 2 }), 'disposed')
+  // Cordis 4.3（DSH 0.4.1）：isDisposed 是正名，uid 是 @deprecated 别名。
+  // 一旦未来 Cordis 移除 uid getter，没有 isDisposed 判断会把活跃行误判成 disposed。
+  assert.equal(fiberStateOf({ isDisposed: false, state: 2 }), 'active')
+  assert.equal(fiberStateOf({ isDisposed: true, state: 2 }), 'disposed')
+  assert.equal(fiberStateOf({ isDisposed: false, uid: 9, state: 3 }), 'failed')
   assert.equal(fiberStateOf({}), 'disposed', 'a fiber without a uid has been disposed')
   assert.equal(fiberStateOf({ uid: 2 }), 'unknown')
 })

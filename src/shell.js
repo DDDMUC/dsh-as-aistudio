@@ -7,7 +7,7 @@
 // is what turns that name into a mount:
 //
 //     const namespace = await import('./vendor/host/' + id + '.js')
-//     await ctx.plugin(namespace.default ?? namespace.plugin ?? namespace)
+//     await (ctx.use ?? ctx.plugin)(namespace.default ?? namespace.plugin ?? namespace)
 //
 // Why the row is a subpath of this package and not the component's own name:
 //
@@ -147,5 +147,10 @@ export async function apply(ctx, config) {
   }
   // No config: a component's own settings belong to its own row when it is
   // installed standalone, and the studio has always mounted it with defaults.
-  await ctx.plugin(plugin)
+  // Cordis 4.3（DSH 0.4.1）起挂载子插件的正名是 `ctx.use`，`ctx.plugin` 只是
+  // 保留的 @deprecated 别名（内部同样转调 `this.use(plugin, config)`）；0.4.0
+  // 及更早的宿主只有 `ctx.plugin`。优先用 `ctx.use`，没有时回落 `ctx.plugin`，
+  // 两个版本的 Cordis 都成立。
+  if (typeof ctx.use === 'function') await ctx.use(plugin)
+  else await ctx.plugin(plugin)
 }
