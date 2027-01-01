@@ -273,3 +273,15 @@ test('the published allocation mirrors the manifest', () => {
   )
   assert.equal(exports.HIDE_OWNERS.length, 3)
 })
+
+test('apply resolves to undefined — Cordis rejects a thenable result that is an object (DSH 0.4.1-alpha.2 Invalid effect)', async () => {
+  // Cordis 4.3.1-alpha.3（DSH 0.4.1-alpha.2）把 plugin apply 也当 effect 跑：apply 返回的
+  // thenable 一旦 resolve，解析值交给 safeCollect —— 只有 function / null / undefined
+  // 合法，普通对象会被 throw new TypeError("Invalid effect") 打成 fiber failed。
+  // 曾经的 `return mountLiveComponents(ctx)` 解析成 mounted 记录（对象），导致
+  // aistudio 客户端无法激活、所有组件按钮消失。
+  const exports = materialize()
+  const stub = contextStub()
+  const result = await exports.apply(stub.ctx)
+  assert.equal(result, undefined, 'apply must not resolve to a plain object')
+})

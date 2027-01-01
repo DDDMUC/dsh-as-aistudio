@@ -2,6 +2,19 @@
 
 本文档按语言分节；每条对应一个版本号。
 
+**0.7.5** —— 修复 DSH 0.4.1-alpha.2 下 aistudio 客户端整体不挂载（`TypeError: Invalid effect`）。
+
+- 症状：DSH 0.4.1-alpha.2 启动后，aistudio 的各组件按钮（编辑 / 重跑 / 删除 / 分叉 / Markdown 气泡 / 裸模预设）全部消失。
+- 根因：Cordis 4.3.1-alpha.3 把 plugin 的 `apply` 也当 effect 跑 —— apply 返回的 thenable 一旦 resolve，
+  解析值会被送进内部 `safeCollect`，只有 `function`（disposer）或 null/undefined 合法；普通对象直接
+  `throw new TypeError("Invalid effect")`，并让该插件的 fiber 变 failed、整条入口不激活。
+  `src/studio.js` 的 apply 末尾 `return mountLiveComponents(ctx)` 解析出来是 `mounted` 记录（对象），
+  于是 DSH 的 web boot 报 `1 entry did not activate: dsh-as-aistudio: failed: TypeError: Invalid effect`。
+- 改法：`apply` 改为 async，`await mountLiveComponents(ctx)` 后 `return undefined`，不再把对象当回调值交回去。
+  挂载行为不变（仍然等 status 响应后才挂组件）。
+- 验证：真实 DSH 0.4.1-alpha.2 页面上（浏览器 console）确认 `did not activate` 警告消失、组件日志出现；
+  新增测试断言 apply resolve 值为 undefined；121 pass / 0 fail。
+
 **0.7.4** —— 适配 DSH 0.4.1-alpha.2：shell 不再把「依赖尚未就绪」的组件判成失败。
 
 - Cordis 4.3.1-alpha.3（随 DSH 0.4.1-alpha.2 升级）把 `Fiber` 改成 thenable：

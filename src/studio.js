@@ -48,7 +48,7 @@ window.__ModuleLoader__.load({
     const NS = 'dsh-as-aistudio'
 
     /** Keep in sync with package.json and src/components.js. */
-    const PLUGIN_VERSION = '0.7.4'
+    const PLUGIN_VERSION = '0.7.5'
 
     /** Presence marker the live verifier reads. */
     const DEBUG_KEY = '__DSH_AS_AISTUDIO__'
@@ -580,7 +580,7 @@ window.__ModuleLoader__.load({
      * tab, lifecycle cleanup.
      * @param ctx - client cordis context (slots and locale by injection).
      */
-    function apply(ctx) {
+    async function apply(ctx) {
       injectStyles()
       ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-as-aistudio: dictionaries')
 
@@ -643,7 +643,15 @@ window.__ModuleLoader__.load({
       // own tab is registered above so a host that never answers delays the
       // components, never the panel that reports on them. Awaiting it is what
       // makes the marker (and this plugin's fiber) mean "the gate has settled".
-      return mountLiveComponents(ctx)
+      //
+      // Cordis 4.3.1-alpha.3（DSH 0.4.1-alpha.2）把 plugin apply 也当 effect 跑：
+      // apply 返回的 thenable 一旦 resolve，解析值会被送进 safeCollect ——
+      // 只有 `function`（disposer）或 null/undefined 是合法的。以前这里是
+      // `return mountLiveComponents(ctx)`，resolve 出来的是 mounted 记录（普通
+      // 对象），于是被 `throw new TypeError("Invalid effect")` 打成 fiber failed，
+      // 整个 aistudio 客户端一个组件都没挂上。这里只等它完成，不再把对象交回去。
+      await mountLiveComponents(ctx)
+      return undefined
     }
 
     exports.apply = apply
