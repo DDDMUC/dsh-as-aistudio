@@ -2,6 +2,24 @@
 
 本文档按语言分节；每条对应一个版本号。
 
+**0.7.4** —— 适配 DSH 0.4.1-alpha.2：shell 不再把「依赖尚未就绪」的组件判成失败。
+
+- Cordis 4.3.1-alpha.3（随 DSH 0.4.1-alpha.2 升级）把 `Fiber` 改成 thenable：
+  `await ctx.use(plugin)` 会在依赖服务还没就绪（PENDING）时抛 `FiberError('PENDING')`。
+  `src/shell.js` 原来 `await ctx.use(plugin)` 只是为了让「组件启动失败」能把行标成
+  failed，结果 `dsh-markdown-bubble`（要 `webServer`）与 `dsh-bare-preset`（要
+  `agentPresets`）因为服务比 aistudio 的行晚就绪，被直接判成 failed ——
+  `fiber is pending: missing webServer` / `missing agentPresets`。
+- 改为读 `fiber.settle()` 的终态：只有 `state === 3`（FAILED）才把它的 `reason`
+  抛出；`PENDING(0)` / `ACTIVE(2)` / `DISPOSED(4)` 不算行失败。pending 的 fiber
+  在服务出现后会自己起来（实测 provide `webServer` 后路由成功注册、provide
+  `agentPresets` 后预设成功注册）。老 Cordis（无 `settle` 方法）仍然走 `await fiber`。
+- `engines.dsh` 保持 `^0.4.0-alpha.1`（宿主判定带 `includePrerelease: true`，实测
+  覆盖 `0.4.1-alpha.2`）；`compatibility.dshReleases` 补 `0.4.1-alpha.2: compatible`。
+- 重新 vendor：`dsh-edit-turn` 0.6.13、`dsh-rerun-turn` 0.3.7（上一轮 peer 范围修复后的
+  发布版本）。
+- 新增测试：pending/active 的 fiber 不拖垮行、failed(3) 的 fiber 仍抛原错误。
+
 **0.7.3** —— 跟进 DSH 0.4.1 的 Cordis 生命周期接口（兼容 0.4.0）。
 
 - `src/shell.js` 挂载子组件优先使用 `ctx.use()`：Cordis 4.3（DSH 0.4.1）把它定为

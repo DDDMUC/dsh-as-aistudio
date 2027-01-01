@@ -151,6 +151,19 @@ export async function apply(ctx, config) {
   // 保留的 @deprecated 别名（内部同样转调 `this.use(plugin, config)`）；0.4.0
   // 及更早的宿主只有 `ctx.plugin`。优先用 `ctx.use`，没有时回落 `ctx.plugin`，
   // 两个版本的 Cordis 都成立。
-  if (typeof ctx.use === 'function') await ctx.use(plugin)
-  else await ctx.plugin(plugin)
+  //
+  // 4.3.1-alpha.3（DSH 0.4.1-alpha.2）起 Fiber 是 thenable：`await fiber` 在
+  // PENDING（声明的依赖服务还没就绪）时会抛 `FiberError('PENDING')`。而 shell
+  // 的 await 只是为了把「组件启动失败」记到行上——**缺服务不算失败**：那个
+  // fiber 会保留在等待态，服务一出现就自己起来（例如 webServer / agentPresets
+  // 比 aistudio 的行就绪得晚）。所以改成读 `settle()` 的终态：只有 FAILED(3)
+  // 才 rethrow；PENDING(0) / ACTIVE(2) / DISPOSED(4) 都不算行失败。
+  const fiber = typeof ctx.use === 'function' ? ctx.use(plugin) : ctx.plugin(plugin)
+  if (fiber !== null && fiber !== undefined && typeof fiber.settle === 'function') {
+    const settled = await fiber.settle()
+    if (settled.state === 3) throw settled.reason
+  } else {
+    // 老 Cordis 的 fiber（或测试桩的 Promise）：等 loading 完成，失败时照常抛。
+    await fiber
+  }
 }

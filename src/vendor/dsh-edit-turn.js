@@ -1,6 +1,6 @@
 // dsh-edit-turn browser half, VENDORED by tools/vendor.mjs - DO NOT EDIT.
 //
-// Source: ../dsh-edit-turn/lib/client.js  (v0.6.12, sha256 7ef0f827e7753b55)
+// Source: ../dsh-edit-turn/lib/client.js  (v0.6.13, sha256 0113214c67fe992c)
 // Regenerate with `npm run vendor`; test/vendor-sync.test.js fails when this is stale.
 //
 // The component registers its factory with the host module loader; inside this
@@ -35,7 +35,7 @@ export default (require) => {
     const RERUN_PREFIX = '/dsh-rerun-turn'
 
     /** Keep in sync with package.json and lib/index.js. */
-    const PLUGIN_VERSION = '0.6.12'
+    const PLUGIN_VERSION = '0.6.13'
 
     // --- copy -----------------------------------------------------------------
 

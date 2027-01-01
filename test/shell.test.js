@@ -121,3 +121,29 @@ test('the shell prefers ctx.use on Cordis 4.3 hosts and falls back to ctx.plugin
 
   // 旧宿主只有 ctx.plugin（shell.test.js 前面的用例已覆盖纯 plugin stub 路径）。
 })
+
+test('a pending fiber (dependency service not installed yet) does not fail the row', async () => {
+  // Cordis 4.3.1-alpha.3（DSH 0.4.1-alpha.2）：fiber 是 thenable，await 会在
+  // PENDING（依赖服务还没就绪）时抛 FiberError('PENDING')。shell 用 settle()
+  // 读终态：PENDING 不是失败 —— 服务稍后出现时该 fiber 会自己起来。
+  const fiber = {
+    state: 0,
+    settle: async () => ({ state: 0, inject: ['webServer'] }),
+    then() {
+      throw new Error('the shell must not await the fiber as a thenable')
+    },
+  }
+  await apply({ use: () => fiber }, { plugin: 'dsh-markdown-bubble' })
+})
+
+test('a failed fiber still fails the row (settle state 3 rethrows its reason)', async () => {
+  const fiber = {
+    settle: async () => ({ state: 3, reason: new Error('boom from the component') }),
+  }
+  await assert.rejects(() => apply({ use: () => fiber }, { plugin: 'dsh-markdown-bubble' }), /boom from the component/)
+})
+
+test('an active fiber settles cleanly through settle()', async () => {
+  const fiber = { settle: async () => ({ state: 2, value: undefined }) }
+  await apply({ use: () => fiber }, { plugin: 'dsh-markdown-bubble' })
+})
